@@ -17,6 +17,8 @@ _KIND = {
     "library": "硬链接",
     "reseed": "辅种",
     "promote": "校验",
+    "search": "搜索",
+    "download": "下载",
 }
 
 

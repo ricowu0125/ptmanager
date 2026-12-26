@@ -26,6 +26,7 @@ from ptmanager.paths import in_download_dir, split_tags
 from ptmanager.qbittorrent import QbError, open_qb
 from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
+from ptmanager.search import SearchService, parse_download_args, parse_download_indices, parse_search_args
 from ptmanager.sites.nexusphp import is_placeholder
 from ptmanager.store import ConfigStore, describe_config, describe_sites
 from ptmanager.telegram import TelegramBot
@@ -206,6 +207,67 @@ def run_service(config_path: Path) -> None:
             return "配置已重新加载"
         return "配置文件没有变化"
 
+    def search_pt(query: str, *, site_id: str | None = None, auto_download: bool = False) -> list[StepResult]:
+        current = store.get()
+        resolved_site = _resolve_site_id(current, site_id) if site_id else None
+
+        def work() -> list[StepResult]:
+            service = SearchService(current, db)
+            if not auto_download:
+                _hits, results = service.search(query, site_id=resolved_site)
+                return results
+            try:
+                with open_qb(current) as qb:
+                    return service.search_and_download(qb, query, site_id=resolved_site)
+            except QbError as exc:
+                return [StepResult("error", str(exc))]
+
+        return locked("search", work)
+
+    def download_pt(
+        *,
+        indices: list[int] | None = None,
+        site_id: str | None = None,
+        torrent_id: str | None = None,
+    ) -> list[StepResult]:
+        current = store.get()
+        service = SearchService(current, db)
+        if not indices and not torrent_id:
+            return service.show_cached()
+        resolved_site = _resolve_site_id(current, site_id) if site_id else None
+        if torrent_id and not resolved_site:
+            candidates = [s for s in current.sites if s.cookie and not is_placeholder(s.url)]
+            if len(candidates) == 1:
+                resolved_site = candidates[0].id
+            else:
+                return [StepResult("warn", "请同时指定站点 id，例如：/dl 站点id 种子id")]
+
+        def work() -> list[StepResult]:
+            try:
+                with open_qb(current) as qb:
+                    if resolved_site and torrent_id:
+                        return service.download_direct(qb, resolved_site, torrent_id)
+                    return service.download_by_indices(qb, indices or [])
+            except QbError as exc:
+                return [StepResult("error", str(exc))]
+
+        return locked("download", work)
+
+    def search_command(arg: str) -> str:
+        query, site_id, auto_download = parse_search_args(arg)
+        if not query:
+            return "用法：/search 关键词（可加 @站点id 指定站点，或 /search go 关键词 搜索并直接下载到 qB）"
+        action_word = "搜索并下载" if auto_download else "搜索"
+        notifier.send(f"正在 PT 站点{action_word}「{query}」，请稍候...")
+        return _text(search_pt(query, site_id=site_id, auto_download=auto_download))
+
+    def download_command(arg: str) -> str:
+        indices, site_id, torrent_id = parse_download_args(arg)
+        if not indices and not torrent_id:
+            return _text(download_pt())
+        notifier.send("正在下载种子并推送给 qBittorrent，请稍候...")
+        return _text(download_pt(indices=indices, site_id=site_id, torrent_id=torrent_id))
+
     def manual_update() -> str:
         current = store.get()
         branch = current.update.branch or "当前分支"
@@ -218,6 +280,40 @@ def run_service(config_path: Path) -> None:
     def dispatch_intent(intent: str, data: dict) -> str | None:
         if intent == "status":
             return status_text()
+        if intent == "search":
+            query = str(data.get("action_query") or "").strip()
+            raw_site = str(data.get("action_site") or "").strip()
+            if not query:
+                return "请告诉我你想搜什么关键词，例如：搜一下 哈利波特 2160p"
+            return _text(search_pt(query, site_id=raw_site or None, auto_download=False))
+        if intent == "search_download":
+            query = str(data.get("action_query") or "").strip()
+            raw_site = str(data.get("action_site") or "").strip()
+            if not query:
+                return "请告诉我你想搜索并下载什么资源，例如：搜一下 沙丘2 2160p 直接下到 qb"
+            return _text(search_pt(query, site_id=raw_site or None, auto_download=True))
+        if intent == "download":
+            raw_indices = data.get("action_indices")
+            indices: list[int] = []
+            if isinstance(raw_indices, list):
+                for item in raw_indices:
+                    if isinstance(item, int) and item > 0:
+                        indices.append(item)
+                    elif isinstance(item, str) and item.strip().isdigit():
+                        indices.append(int(item.strip()))
+            elif isinstance(raw_indices, int) and raw_indices > 0:
+                indices.append(raw_indices)
+            elif isinstance(raw_indices, str):
+                indices.extend(parse_download_indices(raw_indices))
+            raw_site = str(data.get("action_site") or "").strip()
+            raw_tid = str(data.get("action_torrent_id") or "").strip()
+            return _text(
+                download_pt(
+                    indices=indices or None,
+                    site_id=raw_site or None,
+                    torrent_id=raw_tid or None,
+                )
+            )
         if intent == "checkin":
             raw_site = str(data.get("action_site") or "").strip()
             site_id = _resolve_site_id(store.get(), raw_site) if raw_site else None
@@ -262,6 +358,8 @@ def run_service(config_path: Path) -> None:
         update=manual_update,
         configure=configure_text,
         logs=lambda n: tail_log(log_path, n) if log_path else "日志文件未初始化",
+        search=search_command,
+        download=download_command,
     )
 
     def apply_jobs() -> None:

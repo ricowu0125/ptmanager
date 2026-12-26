@@ -16,6 +16,8 @@ _TEXT_DOC_SUFFIXES = {".txt", ".yaml", ".yml", ".json", ".conf", ".ini", ".cfg",
 
 BOT_COMMANDS = [
     {"command": "status", "description": "查看 qB、签到和辅种状态"},
+    {"command": "search", "description": "搜索 PT 种子（/search 关键词，/search go 自动下）"},
+    {"command": "dl", "description": "下载搜索结果并推送给 qB（如 /dl 1）"},
     {"command": "checkin", "description": "立即签到（可加站点 id）"},
     {"command": "link", "description": "预览硬链接，/link go 执行并辅种"},
     {"command": "tidy", "description": "预览/整理下载目录裸视频文件（/tidy go）"},
@@ -100,7 +102,17 @@ class TelegramBot:
                 allowed,
                 cmd_tag,
             )
-            slow_cmd = is_cmd and cmd_tag.split("@", 1)[0].lower() in {"/update", "/checkin", "/link", "/tidy", "/reseed"}
+            slow_cmd = is_cmd and cmd_tag.split("@", 1)[0].lower() in {
+                "/update",
+                "/checkin",
+                "/link",
+                "/tidy",
+                "/reseed",
+                "/search",
+                "/s",
+                "/dl",
+                "/download",
+            }
             if allowed and (not is_cmd or slow_cmd):
                 self._send_typing(config, chat_id)
             reply = on_text(user_id, text)

@@ -8,6 +8,8 @@ from ptmanager.store import ConfigStore, describe_config, describe_sites
 
 HELP = """可用命令：
 /status 查看 qB、签到和辅种
+/search 关键词 搜索 PT 种子（可加 @站点id 指定站点；/search go 关键词 搜索并自动选种推送给 qB）
+/dl 编号 从最近搜索结果下载种子并推送给 qB（如 /dl 1 或 /dl 1 3，无参数看上次结果）
 /checkin 立即签到，可加站点 id
 /link 预览硬链接
 /link go 执行硬链接，并接着辅种
@@ -28,7 +30,7 @@ HELP = """可用命令：
 可设置：qb_url、download_path、qb_prefix、hardlink_path、tmdb_key
 /reload 重新读取配置文件
 
-最省事的用法：直接发一句话或一整段配置（也可直接发 .txt/.yaml 文件），包括 qB 地址/账密、下载位置、硬链接位置、各站点网址和 Cookie，DeepSeek 会自动拆分并校验保存。"""
+最省事的用法：直接发一句话（如「搜一下哈利波特」「下载第 1 个」「搜一下沙丘2直接下到 qb」），或发一整段站点/路径配置（也支持 .txt/.yaml 文件），DeepSeek 会自动识别并执行。"""
 
 _SITE_USAGE = """用法：
 /site add 站点id https://站点地址 显示名
@@ -49,6 +51,8 @@ class CommandActions:
     configure: Callable[[str], str]
     tidy: Callable[[bool], str] | None = None
     logs: Callable[[int], str] | None = None
+    search: Callable[[str], str] | None = None
+    download: Callable[[str], str] | None = None
 
 
 def parse_command(text: str) -> tuple[str, str]:
@@ -98,6 +102,14 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
         if arg.isdigit():
             count = max(1, min(int(arg), 120))
         return actions.logs(count)
+    if command in {"search", "s"}:
+        if actions.search is None:
+            return "当前未启用搜索功能"
+        return actions.search(arg)
+    if command in {"dl", "download"}:
+        if actions.download is None:
+            return "当前未启用下载功能"
+        return actions.download(arg)
     if command == "checkin":
         return actions.checkin(arg or None)
     if command == "link":

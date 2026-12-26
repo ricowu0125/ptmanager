@@ -128,21 +128,25 @@ class QbittorrentClient:
         category: str,
         tags: list[str],
         stopped: bool,
+        content_layout: str = "Original",
+        filename: str = "reseed.torrent",
     ) -> None:
         self._ensure()
-        form = {
-            "savepath": save_path,
-            "autoTMM": "false",
+        form: dict[str, str] = {
             "skip_checking": "false",
-            "contentLayout": "Original",
-            "root_folder": "true",
+            "contentLayout": content_layout,
             "tags": ",".join(tags),
         }
+        if save_path:
+            form["savepath"] = save_path
+            form["autoTMM"] = "false"
+        if content_layout == "Original":
+            form["root_folder"] = "true"
         if category:
             form["category"] = category
         if stopped:
             form.update(_stop_fields(self._version or ""))
-        files = {"torrents": ("reseed.torrent", data, "application/x-bittorrent")}
+        files = {"torrents": (filename, data, "application/x-bittorrent")}
         response = self._request("POST", "/api/v2/torrents/add", data=form, files=files)
         body = response.text.strip()
         if body not in {"", "Ok.", "Ok"}:

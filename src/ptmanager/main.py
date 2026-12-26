@@ -20,6 +20,7 @@ from ptmanager.models import StepResult
 from ptmanager.qbittorrent import QbError, open_qb
 from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
+from ptmanager.search import SearchService
 from ptmanager.service import run_service
 from ptmanager.tmdb import TmdbClient
 
@@ -45,6 +46,15 @@ def main(argv: list[str] | None = None) -> int:
     reseed.add_argument("--dry-run", action="store_true", help="只预览，不添加任务")
     reseed.add_argument("--limit", type=int, help="这一轮最多新增几个任务")
     commands.add_parser("promote", help="检查辅种校验结果，通过的开始做种")
+    search_cmd = commands.add_parser("search", help="搜索 PT 站点种子（可选 --go 自动选种推送 qB）")
+    search_cmd.add_argument("query", nargs="+", help="搜索关键词")
+    search_cmd.add_argument("--site", help="只搜索指定站点 id")
+    search_cmd.add_argument("--limit", type=int, default=10, help="最多显示条数")
+    search_cmd.add_argument("--go", action="store_true", help="搜索后自动选最合适种子推送给 qBittorrent")
+    dl_cmd = commands.add_parser("download", help="按最近搜索编号或站点种子 ID 下载并推送到 qBittorrent")
+    dl_cmd.add_argument("indices", nargs="*", type=int, help="搜索结果编号（可多个）")
+    dl_cmd.add_argument("--site", help="直接下载时的站点 id")
+    dl_cmd.add_argument("--id", dest="torrent_id", help="直接下载时的种子 ID")
     args = parser.parse_args(argv)
     config_path = Path(args.config).expanduser()
 
@@ -72,6 +82,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "promote":
             results = runner.run("promote", lambda: _promote(config, db))
+        elif args.cmd == "search":
+            query_text = " ".join(args.query)
+            results = runner.run(
+                "search",
+                lambda: _search(config, db, query_text, site_id=args.site, limit=args.limit, go=args.go),
+            )
+        elif args.cmd == "download":
+            results = runner.run(
+                "download",
+                lambda: _download(config, db, args.indices, site_id=args.site, torrent_id=args.torrent_id),
+            )
         else:
             parser.error(f"未知命令 {args.cmd}")
             return 2
@@ -176,6 +197,46 @@ def _promote(config: AppConfig, db: Database) -> list[StepResult]:
     if not results:
         return [StepResult("info", "没有等待校验的辅种任务")]
     return results
+
+
+def _search(
+    config: AppConfig,
+    db: Database,
+    query: str,
+    *,
+    site_id: str | None,
+    limit: int,
+    go: bool,
+) -> list[StepResult]:
+    service = SearchService(config, db)
+    if not go:
+        _hits, results = service.search(query, site_id=site_id, limit=limit)
+        return results
+    try:
+        with open_qb(config) as qb:
+            return service.search_and_download(qb, query, site_id=site_id)
+    except QbError as exc:
+        return [StepResult("error", str(exc))]
+
+
+def _download(
+    config: AppConfig,
+    db: Database,
+    indices: list[int],
+    *,
+    site_id: str | None,
+    torrent_id: str | None,
+) -> list[StepResult]:
+    service = SearchService(config, db)
+    if not indices and not torrent_id:
+        return service.show_cached()
+    try:
+        with open_qb(config) as qb:
+            if site_id and torrent_id:
+                return service.download_direct(qb, site_id, torrent_id)
+            return service.download_by_indices(qb, indices)
+    except QbError as exc:
+        return [StepResult("error", str(exc))]
 
 
 def _load_dotenv(config_path: Path) -> None:

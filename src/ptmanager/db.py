@@ -67,6 +67,21 @@ class Database:
                 owner TEXT NOT NULL,
                 acquired_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS search_cache (
+                idx INTEGER PRIMARY KEY,
+                query TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                site_name TEXT NOT NULL,
+                torrent_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                size_text TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                seeders INTEGER,
+                leechers INTEGER,
+                discount TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -280,3 +295,44 @@ class Database:
                 (prefix,),
             )
         )
+
+    def save_search_results(self, query: str, hits: list, now: str) -> None:
+        def op() -> None:
+            self.conn.execute("DELETE FROM search_cache")
+            rows = [
+                (
+                    idx,
+                    query,
+                    hit.site_id,
+                    hit.site_name or hit.site_id,
+                    hit.torrent_id,
+                    hit.name,
+                    hit.subtitle,
+                    hit.size_text,
+                    int(hit.size_bytes or 0),
+                    hit.seeders,
+                    hit.leechers,
+                    hit.discount,
+                    now,
+                )
+                for idx, hit in enumerate(hits, start=1)
+            ]
+            if rows:
+                self.conn.executemany(
+                    """
+                    INSERT INTO search_cache(
+                        idx, query, site_id, site_name, torrent_id, name, subtitle,
+                        size_text, size_bytes, seeders, leechers, discount, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+
+        self._tx(op)
+
+    def get_search_result(self, idx: int) -> dict | None:
+        rows = self._read("SELECT * FROM search_cache WHERE idx=?", (idx,))
+        return rows[0] if rows else None
+
+    def list_search_results(self) -> list[dict]:
+        return self._read("SELECT * FROM search_cache ORDER BY idx")

@@ -11,7 +11,7 @@ import httpx
 
 from ptmanager.config import HttpConfig, SiteConfig
 from ptmanager.models import SearchHit
-from ptmanager.textutil import decode_body, html_to_text
+from ptmanager.textutil import decode_body, html_to_text, human_bytes
 
 DEFAULT_ALREADY = (
     "已经签到",
@@ -32,11 +32,40 @@ DEFAULT_SUCCESS = (
     "check-in successful",
 )
 _DETAIL_RE = re.compile(
-    r"""href=['"][^'"]*?details\.php\?id=(\d+)[^'"]*['"]([^>]*)>(.*?)</a>""",
+    r"""href=['"]([^'"]*?(?<![a-zA-Z0-9_])details\.php\?id=(\d+)[^'"]*)['"]([^>]*)>(.*?)</a>""",
     re.I | re.S,
 )
 _DOWNLOAD_RE = re.compile(r"""download\.php\?id=(\d+)""", re.I)
 _TITLE_RE = re.compile(r"""title=['"]([^'"]+)['"]""", re.I)
+_SUBTITLE_SPAN_RE = re.compile(
+    r"""<span[^>]*class=['"][^'"]*torrent-subtitle-text[^'"]*['"][^>]*>(.*?)</span>""",
+    re.I | re.S,
+)
+_DATA_SIZE_RE = re.compile(r"""data-size-bytes=['"](\d+)['"]""", re.I)
+_DATA_SEEDERS_RE = re.compile(r"""data-seeders=['"](\d+)['"]""", re.I)
+_DATA_LEECHERS_RE = re.compile(r"""data-leechers=['"](\d+)['"]""", re.I)
+_SIZE_TEXT_RE = re.compile(
+    r"""(\d+(?:\.\d+)?)\s*(?:<br\s*/?>\s*)?(TiB|GiB|MiB|KiB|TB|GB|MB|KB)\b""",
+    re.I,
+)
+_DISCOUNT_PATTERNS = (
+    (re.compile(r"""class=['"][^'"]*\bpro_free2up\b""", re.I), "2xFree"),
+    (re.compile(r"""class=['"][^'"]*\bpro_free\b""", re.I), "Free"),
+    (re.compile(r"""class=['"][^'"]*\bpro_50pctdown2up\b""", re.I), "2x50%"),
+    (re.compile(r"""class=['"][^'"]*\bpro_50pctdown\b""", re.I), "50%"),
+    (re.compile(r"""class=['"][^'"]*\bpro_30pctdown\b""", re.I), "30%"),
+    (re.compile(r"""class=['"][^'"]*\bpro_2up\b""", re.I), "2x"),
+)
+_SIZE_UNITS = {
+    "KB": 1024,
+    "KIB": 1024,
+    "MB": 1024**2,
+    "MIB": 1024**2,
+    "GB": 1024**3,
+    "GIB": 1024**3,
+    "TB": 1024**4,
+    "TIB": 1024**4,
+}
 
 
 class SiteError(RuntimeError):
@@ -82,24 +111,78 @@ def classify_checkin(
     return "failed", "无法判断签到结果：" + _excerpt(text)
 
 
-def parse_search_results(html: str, site_id: str) -> list[SearchHit]:
+def parse_search_results(html: str, site_id: str, site_name: str = "") -> list[SearchHit]:
+    # 先收集每个种子的主标题链接（跳过 #startcomments / #seeders / #leechers 等评论/做种数链接，避免覆盖真实标题）
     names: dict[str, str] = {}
+    title_pos: dict[str, int] = {}
+    title_end: dict[str, int] = {}
     for match in _DETAIL_RE.finditer(html):
-        torrent_id = match.group(1)
-        title = ""
-        title_match = _TITLE_RE.search(match.group(2))
-        if title_match:
-            title = unescape(title_match.group(1)).strip()
-        inner = html_to_text(match.group(3))
-        names[torrent_id] = title or inner or names.get(torrent_id, "")
-    hits: list[SearchHit] = []
+        href = match.group(1).lower()
+        torrent_id = match.group(2)
+        if any(token in href for token in ("#startcomments", "#seeders", "#leechers", "cmtpage=", "dllist=1")):
+            continue
+        attrs = match.group(3)
+        title_match = _TITLE_RE.search(attrs)
+        # 有些 NexusPHP 的 title="..." 写在 href 前面，向后回看 <a 标签开头兜底
+        if not title_match:
+            tag_start = html.rfind("<a", max(0, match.start() - 400), match.start())
+            if tag_start >= 0:
+                title_match = _TITLE_RE.search(html[tag_start : match.start()])
+        title = unescape(title_match.group(1)).strip() if title_match else ""
+        inner = html_to_text(match.group(4))
+        candidate = title or inner
+        if not candidate:
+            continue
+        if torrent_id not in names:
+            names[torrent_id] = candidate
+            title_pos[torrent_id] = match.start()
+            title_end[torrent_id] = match.end()
+
+    entries: list[tuple[str, int]] = []
     seen: set[str] = set()
     for match in _DOWNLOAD_RE.finditer(html):
         torrent_id = match.group(1)
         if torrent_id in seen:
             continue
         seen.add(torrent_id)
-        hits.append(SearchHit(site_id, torrent_id, names.get(torrent_id, "")))
+        entries.append((torrent_id, match.start()))
+
+    hits: list[SearchHit] = []
+    for idx, (torrent_id, dl_pos) in enumerate(entries):
+        t_pos = title_pos.get(torrent_id, dl_pos)
+        prev_dl = entries[idx - 1][1] if idx > 0 else 0
+        next_tid, next_dl = entries[idx + 1] if idx + 1 < len(entries) else ("", len(html))
+        next_anchor = min(title_pos.get(next_tid, next_dl), next_dl) if next_tid else len(html)
+
+        row_start = max(prev_dl, min(t_pos, dl_pos) - 900)
+        # 如果现代 NexusPHP 在 <tr data-torrent-id="..."> 上标了元数据，把切片精确对齐到该 <tr>
+        marker = f'data-torrent-id="{torrent_id}"'
+        marker_pos = html.rfind(marker, max(prev_dl, row_start - 1500), min(t_pos, dl_pos) + 1)
+        if marker_pos >= 0:
+            tr_pos = html.rfind("<tr", max(prev_dl, marker_pos - 200), marker_pos)
+            if tr_pos >= 0:
+                row_start = tr_pos
+        row_end = min(next_anchor, max(t_pos, dl_pos) + 5000)
+        chunk = html[row_start:row_end]
+
+        subtitle = _extract_subtitle(chunk, title_end.get(torrent_id, t_pos) - row_start)
+        size_text, size_bytes = _extract_size(chunk)
+        seeders, leechers = _extract_peers(chunk, torrent_id)
+        discount = _extract_discount(chunk)
+        hits.append(
+            SearchHit(
+                site_id=site_id,
+                torrent_id=torrent_id,
+                name=names.get(torrent_id, ""),
+                site_name=site_name or site_id,
+                subtitle=subtitle,
+                size_text=size_text,
+                size_bytes=size_bytes,
+                seeders=seeders,
+                leechers=leechers,
+                discount=discount,
+            )
+        )
     return hits
 
 
@@ -133,7 +216,7 @@ class NexusPHPAdapter:
             timeout=self.http.timeout_seconds,
             follow_redirects=True,
             trust_env=False,
-            proxy=self.site.proxy or None,
+            proxy=self.site.proxy or self.http.proxy or None,
             headers=headers,
         )
         try:
@@ -171,7 +254,7 @@ class NexusPHPAdapter:
         if "login.php" in str(response.url):
             raise SiteError("搜索时未登录，Cookie 无效或已过期")
         html = decode_body(response.content, response.headers.get("content-type", ""))
-        return parse_search_results(html, self.site.id)
+        return parse_search_results(html, self.site.id, site_name=self.site.name)
 
     def download(self, client: httpx.Client, hit: SearchHit) -> bytes:
         try:
@@ -242,3 +325,86 @@ def _excerpt(text: str) -> str:
             start = max(0, index - 12)
             return compact[start : start + 160]
     return compact[:160]
+
+
+def _extract_subtitle(chunk: str, after_title: int) -> str:
+    span = _SUBTITLE_SPAN_RE.search(chunk)
+    if span:
+        return html_to_text(span.group(1))[:160]
+    if after_title < 0 or after_title >= len(chunk):
+        return ""
+    tail = chunk[after_title : after_title + 1600]
+    td_end = tail.lower().find("</td>")
+    if td_end <= 0:
+        return ""
+    cell = tail[:td_end]
+    br = re.search(r"<br\s*/?>", cell, re.I)
+    if not br:
+        return ""
+    after_br = cell[br.end() :]
+    after_br = re.sub(r"(?is)<span[^>]*class=['\"][^'\"]*\btags\b[^'\"]*['\"][^>]*>.*?</span>", " ", after_br)
+    text = html_to_text(after_br)
+    if not text or text.startswith("剩余时间"):
+        return ""
+    return text[:160]
+
+
+def _extract_size(chunk: str) -> tuple[str, int]:
+    data_match = _DATA_SIZE_RE.search(chunk)
+    if data_match:
+        size_bytes = int(data_match.group(1))
+        return human_bytes(size_bytes), size_bytes
+    text_match = _SIZE_TEXT_RE.search(chunk)
+    if not text_match:
+        return "", 0
+    num = float(text_match.group(1))
+    unit = text_match.group(2).upper()
+    size_bytes = int(num * _SIZE_UNITS.get(unit, 1))
+    shown_unit = unit.replace("IB", "B")
+    return f"{text_match.group(1)} {shown_unit}", size_bytes
+
+
+def _extract_peers(chunk: str, torrent_id: str) -> tuple[int | None, int | None]:
+    seeders = _extract_peer_count(chunk, torrent_id, "seeders", _DATA_SEEDERS_RE)
+    leechers = _extract_peer_count(chunk, torrent_id, "leechers", _DATA_LEECHERS_RE)
+    if seeders is None or leechers is None:
+        size_match = _SIZE_TEXT_RE.search(chunk)
+        if size_match:
+            after_size = chunk[size_match.end() :]
+            cells = re.findall(r"(?is)<td\b[^>]*>(.*?)</td>", after_size)[:3]
+            nums = [_parse_int(html_to_text(cell)) for cell in cells]
+            if seeders is None and len(nums) >= 1 and nums[0] is not None:
+                seeders = nums[0]
+            if leechers is None and len(nums) >= 2 and nums[1] is not None:
+                leechers = nums[1]
+    return seeders, leechers
+
+
+def _extract_peer_count(chunk: str, torrent_id: str, anchor: str, data_re: re.Pattern[str]) -> int | None:
+    link = re.search(
+        rf"""href=['"][^'"]*details\.php\?id={re.escape(torrent_id)}[^'"]*#{anchor}['"][^>]*>(.*?)</a>""",
+        chunk,
+        re.I | re.S,
+    )
+    if link:
+        parsed = _parse_int(html_to_text(link.group(1)))
+        if parsed is not None:
+            return parsed
+    data = data_re.search(chunk)
+    if data:
+        return int(data.group(1))
+    return None
+
+
+def _extract_discount(chunk: str) -> str:
+    for pattern, label in _DISCOUNT_PATTERNS:
+        if pattern.search(chunk):
+            return label
+    return ""
+
+
+def _parse_int(text: str) -> int | None:
+    cleaned = text.replace(",", "").strip()
+    if cleaned.isdigit():
+        return int(cleaned)
+    return None

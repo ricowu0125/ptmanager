@@ -51,7 +51,17 @@ class FakeQB:
                 return item
         return None
 
-    def add_torrent(self, data: bytes, *, save_path: str, category: str, tags: list[str], stopped: bool) -> None:
+    def add_torrent(
+        self,
+        data: bytes,
+        *,
+        save_path: str,
+        category: str,
+        tags: list[str],
+        stopped: bool,
+        content_layout: str = "Original",
+        filename: str = "reseed.torrent",
+    ) -> None:
         parsed = parse_torrent(data)
         self.added.append(
             {
@@ -60,6 +70,8 @@ class FakeQB:
                 "category": category,
                 "tags": tags,
                 "stopped": stopped,
+                "content_layout": content_layout,
+                "filename": filename,
             }
         )
         self.torrents_data.append(

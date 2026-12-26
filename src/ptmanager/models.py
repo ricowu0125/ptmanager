@@ -5,6 +5,7 @@ from dataclasses import dataclass
 # 辅种任务用这个标签和分类，硬链接默认避开它们，避免把辅种副本再整理一遍。
 RESEED_TAG = "ptmanager-reseed"
 RESEED_CATEGORY = "pt-reseed"
+DOWNLOAD_TAG = "ptmanager-dl"
 HARDLINK_TAG = "hardlinked"
 HARDLINK_ERROR_TAG = "hardlink-error"
 
@@ -60,3 +61,10 @@ class SearchHit:
     site_id: str
     torrent_id: str
     name: str
+    site_name: str = ""
+    subtitle: str = ""
+    size_text: str = ""
+    size_bytes: int = 0
+    seeders: int | None = None
+    leechers: int | None = None
+    discount: str = ""
