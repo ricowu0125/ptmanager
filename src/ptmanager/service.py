@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -67,6 +68,7 @@ def run_service(config_path: Path) -> None:
     if not config.telegram.allowed_user_ids:
         log.warning("telegram.allowed_user_ids 为空。给机器人发一条消息后，它会回复你的 ID")
     db = Database(Path(config.data_dir) / "ptmanager.db")
+    db.clear_locks_for_pid(os.getpid())
     bot = TelegramBot(store.get, offset_path=Path(config.data_dir) / "telegram-offset")
     notifier = Notifier(bot)
     health = HealthMonitor()

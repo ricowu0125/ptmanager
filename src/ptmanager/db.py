@@ -271,3 +271,12 @@ class Database:
                 (kind, owner),
             )
         )
+
+    def clear_locks_for_pid(self, pid: int) -> None:
+        prefix = f"{pid}-%"
+        self._tx(
+            lambda: self.conn.execute(
+                "DELETE FROM job_lock WHERE owner LIKE ?",
+                (prefix,),
+            )
+        )
