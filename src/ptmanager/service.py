@@ -426,29 +426,39 @@ def run_service(config_path: Path) -> None:
             ),
         )
 
+    last_sub_filter: dict[str, str] = {"query": ""}
+
     def subtitles_card(go: bool, query_filter: str = "") -> BotReply:
         if "subtitles" in db.active_locks():
-            return render_notice_card("字幕任务运行中", "⏳", "上一轮中文字幕补齐还在后台进行中，完成后会自动推送结果。")
-        if not go:
-            notifier.send("💬 正在扫描媒体库字幕情况（检测内封/外挂中字），请稍候...")
-            results = subtitles_job(query_filter, dry_run=True)
-            has_missing = any(item.level == "ok" and "待补中文字幕" in item.message for item in results)
-            cb = f"act:sub_go:{query_filter[:40]}" if query_filter else "act:sub_go"
-            confirm = ("▶️ 一键补齐中文字幕", cb) if has_missing else None
-            title = f"中文字幕检查（{query_filter}）" if query_filter else "媒体库中文字幕检查"
-            return render_step_results(title, "💬", results, confirm_button=confirm)
+            return render_notice_card("字幕任务运行中", "⏳", "上一轮中文字幕任务还在后台进行中，完成后会自动推送结果。")
+        mode_text = "补齐中文字幕" if go else "扫描媒体库中文字幕"
+        scope = f"「{query_filter}」" if query_filter else "整个硬链接媒体库（可发 /sub 片名 精准筛选）"
 
         def worker() -> None:
-            results = subtitles_job(query_filter, dry_run=False)
-            title = f"中文字幕补齐结果（{query_filter}）" if query_filter else "中文字幕补齐结果"
-            notifier.send(render_step_results(title, "💬", results))
+            results = subtitles_job(query_filter, dry_run=not go)
+            if not go:
+                has_missing = any(item.level == "ok" and "待补中文字幕" in item.message for item in results)
+                if query_filter:
+                    candidate_cb = f"act:sub_go:{query_filter}"
+                    if len(candidate_cb.encode("utf-8")) <= 64:
+                        cb = candidate_cb
+                    else:
+                        last_sub_filter["query"] = query_filter
+                        cb = "act:sub_go_last"
+                else:
+                    cb = "act:sub_go"
+                confirm = ("▶️ 一键补齐中文字幕", cb) if has_missing else None
+                title = f"中文字幕检查（{query_filter}）" if query_filter else "媒体库中文字幕检查"
+                notifier.send(render_step_results(title, "💬", results, confirm_button=confirm))
+            else:
+                title = f"中文字幕补齐结果（{query_filter}）" if query_filter else "中文字幕补齐结果"
+                notifier.send(render_step_results(title, "💬", results))
 
         threading.Thread(target=worker, name="ptmanager-subtitles-cmd", daemon=True).start()
-        scope = f"「{query_filter}」" if query_filter else "媒体库缺少中文字幕的影片"
         return render_notice_card(
-            "已开始补齐中文字幕",
+            f"已开始{mode_text}",
             "💬",
-            f"正在后台为{scope}检索并下载 UTF-8 中文字幕（仅写入硬链接目录，不动做种目录），完成后会自动发送结果卡片。",
+            f"正在后台处理{scope}，完成后会自动发送结果卡片；期间可正常使用其他命令。",
         )
 
     def subtitles_command(arg: str) -> BotReply:
@@ -612,6 +622,8 @@ def run_service(config_path: Path) -> None:
             return subtitles_card(False)
         if cb_data == "act:sub_go":
             return subtitles_card(True)
+        if cb_data == "act:sub_go_last":
+            return subtitles_card(True, last_sub_filter["query"])
         if cb_data.startswith("act:sub_go:"):
             return subtitles_card(True, cb_data[len("act:sub_go:") :].strip())
         if cb_data == "act:tidy_preview":

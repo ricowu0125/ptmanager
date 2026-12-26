@@ -2,12 +2,13 @@
 
 跑在 NAS 上的 PT 自动化管理工具。用 Telegram 机器人操作，接入 DeepSeek 解析整段自然语言配置，支持 Git 热更新（无需重启 Docker）。
 
-- 每天给 NexusPHP 站点自动签到
-- 自动将 qBittorrent 布局设为「创建子文件夹」，并整理已有/历史遗留的裸 `.mkv`/`.mp4` 等视频文件（确保每个视频都包在一层文件夹里，不断种、不断硬链接）
-- qBittorrent 下完后，确认本地文件存在且大小一致，再按 TMDB 中文标准片名硬链接到统一目录（电影和剧集放在同一根目录，Infuse 直接刮削）
-- 硬链接之后自动辅种，校验到 100% 才开始做种
+- 每天给 NexusPHP 站点自动签到（无独立签到页的站点自动首页保活）
+- 支持 Telegram 卡片式搜片（`/search`）与点按按钮直接下载推送给 qBittorrent（`/dl`），以及实时下载进度条查询（`/progress`）
+- 自动将 qBittorrent 布局设为「创建子文件夹」，整理已有/历史遗留的裸 `.mkv`/`.mp4` 等视频文件，并自动将单集连载剧合并进同一季文件夹
+- qBittorrent 下完后，确认本地文件存在且大小一致（仅处理配置下载目录内的影音任务，已有同 inode 硬链接自动跳过），按 TMDB 中文标准片名硬链接到统一目录（复用已有 `Season N` 目录），并**自动检测内封/外挂中文字幕、为缺字幕影片下载 UTF-8 中文字幕**
+- 硬链接之后自动跨站辅种（所有已配置站点默认参与），校验到 100% 才开始做种
 - qB、下载目录或任务异常时，通过 Telegram 及时通知
-- Git 公开仓库有更新时自动拉取并原地热替换容器内进程，**不需要重启 Docker**
+- Git 公开仓库每天检查一次更新（或发 `/update` 立即检查），原地热替换容器内进程，**不需要重启 Docker**
 
 下载目录里的原文件不会被删除，原任务继续做种。
 
@@ -60,24 +61,28 @@ DeepSeek 会自动把整段文本拆分成各站点 Cookie、qB 地址/账密、
 常用命令：
 
 ```text
-/status          查看 qB、签到和辅种状态
-/checkin [站点]  立即签到
-/link            预览硬链接
-/link go         整理裸视频 + 执行硬链接并接着辅种
-/tidy            预览下载目录裸视频整理
-/tidy go         立即执行 qB Subfolder 设置、已有裸视频任务套文件夹与历史裸视频整理
-/reseed          预览辅种
-/reseed go       执行辅种
-/config          查看当前配置（密钥脱敏）
-/sites           查看站点和 Cookie 状态
-/logs [行数]     查看最近运行和调试日志（自动脱敏）
-/update          立即从 Git 拉取新版本并热部署（无需重启 Docker）
-/reload          重新读取配置文件
+/status            查看运行仪表盘（含快捷操作按钮）
+/search 关键词     搜索 PT 种子并返回卡片与下载按钮（/search go 一键下最优）
+/dl 编号           下载搜索结果并推送给 qB（如 /dl 1 3，无参数重看列表）
+/progress          查看 qB 正在下载的任务进度条与实时速率（简写 /p）
+/checkin [站点]    立即签到
+/link              预览硬链接
+/link go           整理裸视频 + 执行硬链接（自动补中文字幕）并接着辅种
+/sub [片名]        扫描媒体库缺少中文字幕的影片（/sub go 自动补齐）
+/tidy              预览下载目录裸视频整理
+/tidy go           立即执行 qB Subfolder 设置、已有裸视频任务套文件夹与历史裸视频整理
+/reseed            预览辅种（后台异步执行不卡机器人）
+/reseed go         执行辅种
+/config            查看当前配置（密钥脱敏）
+/sites             查看站点和 Cookie 状态
+/logs [行数]       查看最近运行和调试日志（可折叠，自动脱敏）
+/update            立即从 Git 拉取新版本并热部署（无需重启 Docker）
+/reload            重新读取配置文件
 ```
 
 ## Git 自动热更新（无需重启 Docker）
 
-- 默认指向公开仓库 `https://github.com/ricowu0125/ptmanager.git`（`main` 分支），每 5 分钟检查一次，也可随时发送 `/update` 立即触发。
+- 默认指向公开仓库 `https://github.com/ricowu0125/ptmanager.git`（`main` 分支），每天自动检查一次，也可随时发送 `/update` 立即触发。
 - 代码克隆在独立 Docker 卷 `/opt/pt` 中，拉到新提交后通过 `os.execve` 原地替换容器内 Python 进程（PID 1 不退出，Docker 不会重启），配置 `/config`、SQLite 数据库和 Telegram 消息偏移量保持连续。
 - 仅代码改动时直接热切换；若 `pyproject.toml` 依赖变化，会先重新安装依赖再切换（安装失败自动回滚）。
 
