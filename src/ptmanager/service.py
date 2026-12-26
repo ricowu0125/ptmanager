@@ -378,12 +378,30 @@ def run_service(config_path: Path) -> None:
         return render_step_results("下载目录整理预览", "🧹", results, confirm_button=confirm)
 
     def reseed_card(go: bool) -> BotReply:
-        results = reseed(dry_run=not go)
-        if go:
-            return render_step_results("跨站辅种执行结果", "🌱", results)
-        has_action = any(item.level == "ok" for item in results)
-        confirm = ("▶️ 立即执行辅种", "act:reseed_go") if has_action else None
-        return render_step_results("跨站辅种预览", "🌱", results, confirm_button=confirm)
+        if "reseed" in db.active_locks():
+            return render_notice_card(
+                "辅种正在运行",
+                "⏳",
+                "上一轮跨站辅种扫描还在后台进行中，完成后会自动推送结果卡片给你。",
+            )
+        mode_text = "执行跨站辅种" if go else "扫描可辅种预览"
+
+        def worker() -> None:
+            results = reseed(dry_run=not go)
+            if go:
+                card = render_step_results("跨站辅种执行结果", "🌱", results)
+            else:
+                has_action = any(item.level == "ok" for item in results)
+                confirm = ("▶️ 立即执行辅种", "act:reseed_go") if has_action else None
+                card = render_step_results("跨站辅种预览", "🌱", results, confirm_button=confirm)
+            notifier.send(card)
+
+        threading.Thread(target=worker, name="ptmanager-reseed-cmd", daemon=True).start()
+        return render_notice_card(
+            f"已开始{mode_text}",
+            "🌱",
+            "正在后台跨站检索可辅种种子（已自动按体积初筛提速），扫描完成后会自动发结果卡片给你；期间可正常使用其他命令。",
+        )
 
     def checkin_card(site_id: str | None) -> BotReply:
         return render_step_results("站点签到结果", "✅", checkin(site_id))
@@ -534,7 +552,6 @@ def run_service(config_path: Path) -> None:
         if cb_data == "act:reseed_preview":
             return reseed_card(False)
         if cb_data == "act:reseed_go":
-            notifier.send("🌱 正在执行跨站辅种，请稍候...")
             return reseed_card(True)
         if cb_data == "act:config":
             return render_config_card(store.get())

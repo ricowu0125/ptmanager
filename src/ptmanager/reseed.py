@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 import os
 import re
 import time
@@ -17,9 +18,10 @@ from ptmanager.models import (
     FileNode,
     LocalTorrent,
     ParsedTorrent,
+    SearchHit,
     StepResult,
 )
-from ptmanager.naming import parse_release
+from ptmanager.naming import VIDEO_SUFFIXES, parse_release
 from ptmanager.paths import in_download_dir, map_save_path, safe_parts, split_rel, split_tags, unmap_save_path
 from ptmanager.qbittorrent import QbError
 from ptmanager.sites.nexusphp import NexusPHPAdapter, SiteError, is_placeholder
@@ -27,8 +29,12 @@ from ptmanager.textutil import human_bytes
 from ptmanager.timeutil import age_seconds, now_text, today_text
 from ptmanager.torrent import parse_torrent
 
+log = logging.getLogger("ptmanager.reseed")
 _ACTIVE = {"uploading", "stalledUP", "queuedUP", "forcedUP"}
 _KEEP = {"mismatch", "seeding", "checking", "added"}
+# 站点出现网络超时等故障时短暂冷却，避免 60 秒轮询的硬链接任务被反复拖慢
+_SITE_COOLDOWN_UNTIL: dict[str, float] = {}
+_SITE_COOLDOWN_SECONDS = 15 * 60
 
 
 class ReseedService:
@@ -62,7 +68,7 @@ class ReseedService:
         stats = {"added": 0, "checked": 0, "small": 0, "existing": 0}
         self._from_watch(qb, locals_, stats, budget, dry_run, results)
         if stats["added"] < budget:
-            self._from_sites(qb, locals_, stats, budget, dry_run, results)
+            self._from_sites(qb, locals_, stats, budget, dry_run, results, respect_cooldown=False)
         if not dry_run:
             results.extend(self.promote(qb, dry_run=False))
         verb = "将添加" if dry_run else "已添加"
@@ -94,7 +100,7 @@ class ReseedService:
             return results
         budget = self.config.reseed.max_new_per_run
         stats = {"added": 0, "checked": 0, "small": 0, "existing": 0}
-        searched_sites = self._from_sites(qb, locals_, stats, budget, dry_run, results)
+        searched_sites = self._from_sites(qb, locals_, stats, budget, dry_run, results, respect_cooldown=True)
         verb = "将添加" if dry_run else "已添加"
         if stats["added"] > 0:
             sites_text = "、".join(searched_sites) or "站点"
@@ -182,7 +188,17 @@ class ReseedService:
             if self._consider(qb, locals_, parsed, data, "watch", stats, dry_run, results):
                 stats["added"] += 1
 
-    def _from_sites(self, qb, locals_, stats, budget, dry_run, results) -> list[str]:
+    def _from_sites(
+        self,
+        qb,
+        locals_,
+        stats,
+        budget,
+        dry_run,
+        results,
+        *,
+        respect_cooldown: bool = False,
+    ) -> list[str]:
         sites = [
             site
             for site in self.config.sites
@@ -195,11 +211,15 @@ class ReseedService:
         groups = _group_locals_by_content(ordered)
         day = today_text(self.config.scheduler.timezone)
         searched_sites: list[str] = []
+        now_mono = time.monotonic()
         for site in sites:
             if stats["added"] >= budget:
                 break
             if not site.cookie:
                 results.append(StepResult("warn", f"{site.name} 未配置 Cookie，跳过辅种搜索"))
+                continue
+            if respect_cooldown and _SITE_COOLDOWN_UNTIL.get(site.id, 0.0) > now_mono:
+                log.debug("站点 %s 处于网络故障冷却期，本轮后台辅种暂跳过", site.id)
                 continue
             site_domain = _root_domain(site.url)
             searched = 0
@@ -228,6 +248,7 @@ class ReseedService:
                                 hits = adapter.search(client, query_text)
                             except SiteError as exc:
                                 results.append(StepResult("error", f"{site.name} 搜索《{local.name}》失败：{exc}"))
+                                _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _SITE_COOLDOWN_SECONDS
                                 failed_site = True
                                 break
                             self._pause()
@@ -235,8 +256,19 @@ class ReseedService:
                                 break
                         if failed_site:
                             break
+                        _SITE_COOLDOWN_UNTIL.pop(site.id, None)
+                        candidates = _filter_hits_by_size(hits, local, locals_)[: self.config.reseed.max_hits_per_site]
+                        log.info(
+                            "辅种检索 %s [%d/%d]《%s》：搜索命中 %d 条，体积初筛 %d 条",
+                            site.id,
+                            searched,
+                            self.config.reseed.max_locals_per_run,
+                            local.name[:60],
+                            len(hits),
+                            len(candidates),
+                        )
                         done = True
-                        for hit in hits[: self.config.reseed.max_hits_per_site]:
+                        for hit in candidates:
                             if stats["added"] >= budget:
                                 done = False
                                 break
@@ -258,13 +290,14 @@ class ReseedService:
                             for item in group:
                                 self.db.mark_searched(site.id, item.infohash, day)
             except SiteError as exc:
+                _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _SITE_COOLDOWN_SECONDS
                 results.append(StepResult("error", f"{site.name}：{exc}"))
         return searched_sites
 
     def _make_adapter(self, site: SiteConfig) -> NexusPHPAdapter:
         if self._adapter_factory is not None:
             return self._adapter_factory(site)
-        return NexusPHPAdapter(site, self.config.http)
+        return NexusPHPAdapter(site, self.config.http, fallback_proxy=self.config.telegram.proxy)
 
     def _consider(self, qb, locals_, parsed: ParsedTorrent, data: bytes, site_id: str, stats, dry_run: bool, results) -> bool:
         remote_hash = parsed.infohash.lower()
@@ -590,4 +623,36 @@ def _group_already_on_site(group: list[LocalTorrent], site_id: str, site_domain:
             return True
         if site_domain and item.tracker and _root_domain(item.tracker) == site_domain:
             return True
+    return False
+
+
+def _filter_hits_by_size(
+    hits: list[SearchHit],
+    primary: LocalTorrent,
+    all_locals: list[LocalTorrent],
+) -> list[SearchHit]:
+    """利用搜索页解析出的体积提前剔除不可能匹配的候选，大幅减少无效 .torrent 下载。"""
+    matched: list[SearchHit] = []
+    for hit in hits:
+        if hit.size_bytes <= 0:
+            matched.append(hit)
+            continue
+        if _size_can_match(hit.size_bytes, primary) or any(
+            _size_can_match(hit.size_bytes, other) for other in all_locals if other is not primary
+        ):
+            matched.append(hit)
+    return matched
+
+
+def _size_can_match(remote_bytes: int, local: LocalTorrent) -> bool:
+    total = local.total_bytes
+    if total <= 0:
+        return True
+    margin = max(int(total * 0.03), 50 * 1024 * 1024)
+    if abs(remote_bytes - total) <= margin:
+        return True
+    # 本地是多集剧集/合集包时，远端有可能是其中的单集或子集
+    video_count = sum(1 for node in local.files if Path(node.parts[-1]).suffix.lower() in VIDEO_SUFFIXES)
+    if video_count >= 2 and remote_bytes <= total + margin:
+        return True
     return False

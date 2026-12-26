@@ -358,3 +358,80 @@ def test_reseed_dedupes_cross_seeded_groups_and_skips_same_tracker_domain(tmp_pa
     assert queried
     assert all(site_id == "hdh" for site_id, _q in queried)
     assert all("OnlyAud" in q for _s, q in queried)
+
+
+def test_reseed_size_prefilter_and_auto_proxy_failover(tmp_path):
+    import httpx
+    from ptmanager.models import FileNode, LocalTorrent, SearchHit
+    from ptmanager.reseed import _filter_hits_by_size
+    from ptmanager.sites.nexusphp import _SITE_PREFERRED_PROXY, _AutoProxyClient
+
+    gb = 1024**3
+    single_movie = LocalTorrent(
+        infohash="m1",
+        name="Movie.2024",
+        category="",
+        tags=(),
+        save_path="/down",
+        files=(FileNode(("Movie.2024", "Movie.2024.mkv"), 20 * gb),),
+    )
+    season_pack = LocalTorrent(
+        infohash="s1",
+        name="Show.S01",
+        category="",
+        tags=(),
+        save_path="/down",
+        files=(
+            FileNode(("Show.S01", "E01.mkv"), 5 * gb),
+            FileNode(("Show.S01", "E02.mkv"), 5 * gb),
+        ),
+    )
+    hits = [
+        SearchHit("aud", "1", "Wrong.70G", size_bytes=70 * gb),
+        SearchHit("aud", "2", "Right.20G", size_bytes=20 * gb + 10 * 1024**2),
+        SearchHit("aud", "3", "Small.3G", size_bytes=3 * gb),
+        SearchHit("aud", "4", "UnknownSize", size_bytes=0),
+    ]
+    filtered_single = _filter_hits_by_size(hits, single_movie, [single_movie])
+    assert [h.torrent_id for h in filtered_single] == ["2", "4"]
+
+    # 多集合集允许远端更小的单集子集通过初筛
+    filtered_pack = _filter_hits_by_size(hits, season_pack, [season_pack])
+    assert [h.torrent_id for h in filtered_pack] == ["3", "4"]
+
+    # _AutoProxyClient：主链路超时后自动切到备用代理，并记住首选链路
+    _SITE_PREFERRED_PROXY.pop("pthome_test", None)
+    tried = []
+
+    class _StubClient:
+        def __init__(self, proxy):
+            self.proxy = proxy
+
+        def request(self, method, url, **_kw):
+            tried.append(self.proxy)
+            if self.proxy is None:
+                raise httpx.ConnectTimeout("timeout")
+            return httpx.Response(200, text="ok")
+
+        def close(self):
+            pass
+
+    auto = _AutoProxyClient(
+        site_id="pthome_test",
+        routes=[None, "http://192.168.1.4:1082"],
+        timeout=5,
+        headers={},
+    )
+    auto._clients[None] = _StubClient(None)  # type: ignore[assignment]
+    auto._clients["http://192.168.1.4:1082"] = _StubClient("http://192.168.1.4:1082")  # type: ignore[assignment]
+    resp1 = auto.get("https://pthome.test/torrents.php")
+    assert resp1.status_code == 200
+    assert tried == [None, "http://192.168.1.4:1082"]
+    assert _SITE_PREFERRED_PROXY["pthome_test"] == "http://192.168.1.4:1082"
+
+    # 第二次直接走已记住的代理，不再浪费直连超时
+    tried.clear()
+    resp2 = auto.get("https://pthome.test/torrents.php")
+    assert resp2.status_code == 200
+    assert tried == ["http://192.168.1.4:1082"]
+    _SITE_PREFERRED_PROXY.pop("pthome_test", None)

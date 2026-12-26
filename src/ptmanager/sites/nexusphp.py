@@ -4,6 +4,7 @@ import json
 import re
 from contextlib import contextmanager
 from html import unescape
+import logging
 from typing import Iterator
 from urllib.parse import urlparse
 
@@ -12,6 +13,10 @@ import httpx
 from ptmanager.config import HttpConfig, SiteConfig
 from ptmanager.models import SearchHit
 from ptmanager.textutil import decode_body, html_to_text, human_bytes
+
+log = logging.getLogger("ptmanager.site")
+# 记住本次进程中直连超时、需要走代理才通的站点，避免每次请求重复等超时
+_SITE_PREFERRED_PROXY: dict[str, str | None] = {}
 
 DEFAULT_ALREADY = (
     "已经签到",
@@ -190,9 +195,10 @@ def parse_search_results(html: str, site_id: str, site_name: str = "") -> list[S
 
 
 class NexusPHPAdapter:
-    def __init__(self, site: SiteConfig, http: HttpConfig):
+    def __init__(self, site: SiteConfig, http: HttpConfig, *, fallback_proxy: str = ""):
         self.site = site
         self.http = http
+        self.fallback_proxy = fallback_proxy.strip()
 
     def _headers(self) -> dict[str, str]:
         ua = self.site.user_agent or self.http.user_agent
@@ -215,17 +221,46 @@ class NexusPHPAdapter:
     @contextmanager
     def open_client(self) -> Iterator[httpx.Client]:
         headers = self._headers()
-        client = httpx.Client(
+        primary = self.site.proxy or self.http.proxy or None
+        alternate: str | None = None
+        if primary is None and self.fallback_proxy:
+            alternate = self.fallback_proxy
+        elif primary is not None:
+            alternate = None
+
+        routes: list[str | None] = [primary]
+        if alternate != primary and (alternate is not None or primary is not None):
+            routes.append(alternate)
+
+        preferred = _SITE_PREFERRED_PROXY.get(self.site.id)
+        if preferred in routes and routes[0] != preferred:
+            routes.remove(preferred)
+            routes.insert(0, preferred)
+
+        if len(routes) == 1:
+            client = httpx.Client(
+                timeout=self.http.timeout_seconds,
+                follow_redirects=True,
+                trust_env=False,
+                proxy=routes[0],
+                headers=headers,
+            )
+            try:
+                yield client
+            finally:
+                client.close()
+            return
+
+        failover = _AutoProxyClient(
+            site_id=self.site.id,
+            routes=routes,
             timeout=self.http.timeout_seconds,
-            follow_redirects=True,
-            trust_env=False,
-            proxy=self.site.proxy or self.http.proxy or None,
             headers=headers,
         )
         try:
-            yield client
+            yield failover  # type: ignore[misc]
         finally:
-            client.close()
+            failover.close()
 
     def checkin(self, client: httpx.Client) -> tuple[str, str]:
         url = _join(self.site.url, self.site.checkin.path)
@@ -492,3 +527,73 @@ def _parse_int(text: str) -> int | None:
     if cleaned.isdigit():
         return int(cleaned)
     return None
+
+
+class _AutoProxyClient:
+    """在直连与备用代理之间自动故障切换，并记住可用链路避免反复等待超时。"""
+
+    def __init__(
+        self,
+        *,
+        site_id: str,
+        routes: list[str | None],
+        timeout: float,
+        headers: dict[str, str],
+    ):
+        self.site_id = site_id
+        self.routes = list(routes)
+        self.timeout = timeout
+        self.headers = headers
+        self._clients: dict[str | None, httpx.Client] = {}
+
+    def get(self, url: str, **kwargs: object) -> httpx.Response:
+        return self._request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: object) -> httpx.Response:
+        return self._request("POST", url, **kwargs)
+
+    def close(self) -> None:
+        for client in self._clients.values():
+            client.close()
+        self._clients.clear()
+
+    def _client_for(self, proxy: str | None) -> httpx.Client:
+        existing = self._clients.get(proxy)
+        if existing is not None:
+            return existing
+        created = httpx.Client(
+            timeout=self.timeout,
+            follow_redirects=True,
+            trust_env=False,
+            proxy=proxy,
+            headers=self.headers,
+        )
+        self._clients[proxy] = created
+        return created
+
+    def _request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+        last_exc: httpx.HTTPError | None = None
+        for idx, route in enumerate(list(self.routes)):
+            client = self._client_for(route)
+            try:
+                response = client.request(method, url, **kwargs)  # type: ignore[arg-type]
+                if idx > 0:
+                    # 备用链路成功，提升为本次会话及进程首选链路
+                    self.routes.remove(route)
+                    self.routes.insert(0, route)
+                    _SITE_PREFERRED_PROXY[self.site_id] = route
+                    log.info("站点 %s 已自动切换至%s链路", self.site_id, route or "直连")
+                return response
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if idx + 1 < len(self.routes):
+                    nxt = self.routes[idx + 1]
+                    log.debug(
+                        "站点 %s 经 %s 请求失败（%s），自动重试 %s",
+                        self.site_id,
+                        route or "直连",
+                        exc,
+                        nxt or "直连",
+                    )
+        assert last_exc is not None
+        raise last_exc
