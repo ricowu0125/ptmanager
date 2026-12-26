@@ -70,6 +70,7 @@ DeepSeek 会自动把整段文本拆分成各站点 Cookie、qB 地址/账密、
 /reseed go       执行辅种
 /config          查看当前配置（密钥脱敏）
 /sites           查看站点和 Cookie 状态
+/logs [行数]     查看最近运行和调试日志（自动脱敏）
 /update          立即从 Git 拉取新版本并热部署（无需重启 Docker）
 /reload          重新读取配置文件
 ```
@@ -85,7 +86,7 @@ DeepSeek 会自动把整段文本拆分成各站点 Cookie、qB 地址/账密、
 为避免下载目录根路径直接散落裸 `.mkv` / `.mp4` 等视频文件（没有包裹一层文件夹），程序提供三层防护：
 
 1. **新下载源头防呆**（`qbittorrent.enforce_subfolder: true`）：自动将 qBittorrent 全局布局 `torrent_content_layout` 设为 `Subfolder`，以后每个单文件下载任务自动创建子文件夹。
-2. **qB 已有裸视频任务修复**：扫描 qB 中顶层直接是裸视频文件的非辅种任务，通过 qB API `renameFile` 自动套入一层同名文件夹，**不中断做种、不破坏已有硬链接**。
+2. **qB 已有裸视频任务修复**：扫描 qB 中顶层直接是裸视频文件的任务：单任务用 `renameFile` 套入子文件夹；多任务辅种共享同一裸文件时，先同盘预建硬链接到子文件夹再统一 `setLocation`，待全部迁移完成后自动清理旧裸链接，**不中断做种、不破坏已有硬链接**。
 3. **历史遗留裸视频清理**（`qbittorrent.tidy_orphans: true`）：在完整核对 qB 全部任务清单后，对下载目录顶层未被 qB 追踪、且非最近 60 秒写入的历史裸视频文件（及同前缀裸字幕），自动原子移入 `<片名>/<文件名>`（同盘移动保留 inode，不覆盖已有同名文件）。
 
 可随时在 Telegram 里用 `/tidy` 预览、`/tidy go` 执行，或在容器内运行 `docker compose exec ptmanager ptmanager tidy --dry-run`。
