@@ -182,7 +182,7 @@ class LlmConfig(BaseModel):
 class UpdateConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     enabled: bool = False
-    interval_minutes: int = Field(default=30, ge=1, le=1440)
+    interval_minutes: int = Field(default=1440, ge=1, le=10080)
     remote: str = "origin"
     branch: str = ""
     repository: str = ""

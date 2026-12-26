@@ -577,7 +577,6 @@ def run_service(config_path: Path) -> None:
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=600,
-                next_run_time=soon,
                 replace_existing=True,
             )
         scheduler.add_job(

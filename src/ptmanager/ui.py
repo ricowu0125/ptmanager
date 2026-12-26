@@ -5,6 +5,7 @@ import os
 
 from ptmanager.config import AppConfig
 from ptmanager.models import StepResult
+from ptmanager.store import format_update_interval
 from ptmanager.telegram import BotReply
 
 _LEVEL_ICON = {
@@ -113,7 +114,7 @@ def render_status_card(
     sections.append("<b>✅ 站点签到</b>\n<blockquote>" + "\n".join(site_lines) + "</blockquote>")
 
     tmdb_state = "🟢 已填写" if config.tmdb.api_key else "🔴 未填写"
-    upd_state = f"每 {config.update.interval_minutes} 分钟" if config.update.enabled else "关"
+    upd_state = format_update_interval(config.update.interval_minutes) if config.update.enabled else "关"
     auto_lines = [
         f"⏰ 定时签到：<code>{_e(config.scheduler.checkin_cron)}</code>（{_e(config.scheduler.timezone)}）",
         f"🎞 TMDB Key：{tmdb_state}  ·  热更新：<code>{_e(upd_state)}</code>",
@@ -166,7 +167,7 @@ def render_config_card(config: AppConfig) -> BotReply:
 
     upd = config.update
     upd_line = (
-        f"🟢 每 <code>{upd.interval_minutes}</code> 分钟 · 分支 <code>{_e(upd.branch or '当前')}</code>"
+        f"🟢 <code>{_e(format_update_interval(upd.interval_minutes))}</code> · 分支 <code>{_e(upd.branch or '当前')}</code>"
         if upd.enabled
         else "⚪ 关闭"
     )

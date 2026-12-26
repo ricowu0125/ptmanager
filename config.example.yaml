@@ -42,7 +42,7 @@ http:
 
 update:
   enabled: true
-  interval_minutes: 5      # 每 5 分钟检查 Git 公开仓库更新，有新提交自动热重启进程，无需重启 Docker
+  interval_minutes: 1440   # 每天检查一次 Git 公开仓库更新，其余随时发 /update 手动触发热更新，无需重启 Docker
   remote: origin
   branch: main
   repository: "https://github.com/ricowu0125/ptmanager.git"

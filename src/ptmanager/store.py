@@ -202,6 +202,16 @@ def _describe_llm(config: AppConfig) -> str:
     return f"模型：{config.llm.model}，Key {state}"
 
 
+def format_update_interval(minutes: int) -> str:
+    if minutes == 1440:
+        return "每天一次"
+    if minutes % 1440 == 0:
+        return f"每 {minutes // 1440} 天"
+    if minutes % 60 == 0:
+        return f"每 {minutes // 60} 小时"
+    return f"每 {minutes} 分钟"
+
+
 def _describe_update(config: AppConfig) -> str:
     options = config.update
     if not options.enabled:
@@ -210,7 +220,7 @@ def _describe_update(config: AppConfig) -> str:
     repo = options.repository or os.environ.get("PT_REPOSITORY", "").strip()
     repo_part = f"，仓库 {repo}" if repo else ""
     token = "，Token 已填写" if options.token else ""
-    return f"自动更新：每 {options.interval_minutes} 分钟，分支 {branch}{repo_part}{token}"
+    return f"自动更新：{format_update_interval(options.interval_minutes)}，分支 {branch}{repo_part}{token}"
 
 
 def describe_sites(config: AppConfig) -> str:
