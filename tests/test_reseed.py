@@ -305,3 +305,56 @@ def test_search_for_reports_reseed_status_skips_origin_site_and_notifier_keeps_s
     assert len(sent) == 1
     assert "美食总动员" in sent[0].text
     assert "自动辅种已查（HDHome）" in sent[0].text
+
+
+def test_reseed_dedupes_cross_seeded_groups_and_skips_same_tracker_domain(tmp_path):
+    from contextlib import contextmanager
+    from ptmanager.config import SiteConfig
+
+    save = tmp_path / "down"
+    write_file(save, "Shared.2024/Shared.2024.mkv", 200)
+    write_file(save, "OnlyAud.2025/OnlyAud.2025.mkv", 150)
+
+    h1 = parse_torrent(make_torrent("Shared.2024", [(("Shared.2024.mkv",), 200)], source=b"a")).infohash
+    h2 = parse_torrent(make_torrent("Shared.2024", [(("Shared.2024.mkv",), 200)], source=b"b")).infohash
+    h3 = parse_torrent(make_torrent("OnlyAud.2025", [(("OnlyAud.2025.mkv",), 150)], source=b"c")).infohash
+
+    site_aud = SiteConfig(id="aud", name="观众", url="https://audiences.me", cookie="uid=1")
+    site_hdh = SiteConfig(id="hdh", name="HDHome", url="https://hdhome.org", cookie="uid=2")
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        reseed=ReSeedConfig(pause_seconds=0, min_total_bytes=1, min_largest_file_bytes=1),
+        sites=[site_aud, site_hdh],
+    )
+    db = Database(tmp_path / "data" / "pt.db")
+    fake = FakeQB()
+    add_completed(fake, h1, "Shared.2024", "", save, [("Shared.2024/Shared.2024.mkv", 200)])
+    add_completed(fake, h2, "Shared.2024", "", save, [("Shared.2024/Shared.2024.mkv", 200)])
+    add_completed(fake, h3, "OnlyAud.2025", "", save, [("OnlyAud.2025/OnlyAud.2025.mkv", 150)])
+    # Shared.2024 同时在 audiences.me 和 hdhome.org 做种；OnlyAud.2025 只在 audiences.me 做种
+    fake.torrent(h1)["tracker"] = "https://t.audiences.me/announce.php?passkey=1"
+    fake.torrent(h2)["tracker"] = "https://t.hdhome.org/announce.php?passkey=2"
+    fake.torrent(h3)["tracker"] = "https://t.audiences.me/announce.php?passkey=1"
+
+    queried: list[tuple[str, str]] = []
+
+    class _Adapter:
+        def __init__(self, site):
+            self.site = site
+
+        @contextmanager
+        def open_client(self):
+            yield object()
+
+        def search(self, _c, query: str):
+            queried.append((self.site.id, query))
+            return []
+
+        def download(self, _c, _hit) -> bytes:
+            return b""
+
+    ReseedService(config, db, adapter_factory=lambda s: _Adapter(s)).run(fake, dry_run=True)
+    # Shared.2024 两站都已有，完全跳过；OnlyAud.2025 已有 audiences.me，只查 hdh
+    assert queried
+    assert all(site_id == "hdh" for site_id, _q in queried)
+    assert all("OnlyAud" in q for _s, q in queried)

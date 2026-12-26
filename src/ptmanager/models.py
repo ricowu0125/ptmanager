@@ -50,6 +50,7 @@ class LocalTorrent:
     tags: tuple[str, ...]
     save_path: str
     files: tuple[FileNode, ...]
+    tracker: str = ""
 
     @property
     def total_bytes(self) -> int:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from ptmanager.config import AppConfig, SiteConfig
 from ptmanager.db import Database
@@ -190,6 +192,7 @@ class ReseedService:
             results.append(StepResult("info", "还没有配置可用于辅种的站点，也没有 reseed.watch_dir"))
             return []
         ordered = sorted(locals_, key=lambda item: item.total_bytes, reverse=True)
+        groups = _group_locals_by_content(ordered)
         day = today_text(self.config.scheduler.timezone)
         searched_sites: list[str] = []
         for site in sites:
@@ -198,20 +201,23 @@ class ReseedService:
             if not site.cookie:
                 results.append(StepResult("warn", f"{site.name} 未配置 Cookie，跳过辅种搜索"))
                 continue
+            site_domain = _root_domain(site.url)
             searched = 0
             adapter = self._make_adapter(site)
             try:
                 with adapter.open_client() as client:
-                    for local in ordered:
+                    for group in groups:
                         if stats["added"] >= budget or searched >= self.config.reseed.max_locals_per_run:
                             break
-                        if self.db.searched(site.id, local.infohash, day):
+                        if all(self.db.searched(site.id, item.infohash, day) for item in group):
                             continue
-                        # 如果该任务就是从本站下载的，跳过回查本站并记为今日已处理
-                        if f"from-{site.id}".lower() in {tag.lower() for tag in local.tags}:
+                        # 若同一份本地文件已在当前站点做种（来源标签匹配或同 tracker 主域名），直接跳过，避免浪费请求
+                        if _group_already_on_site(group, site.id, site_domain):
                             if not dry_run:
-                                self.db.mark_searched(site.id, local.infohash, day)
+                                for item in group:
+                                    self.db.mark_searched(site.id, item.infohash, day)
                             continue
+                        local = group[0]
                         searched += 1
                         if site.name not in searched_sites:
                             searched_sites.append(site.name)
@@ -249,7 +255,8 @@ class ReseedService:
                             if self._consider(qb, locals_, parsed, data, site.id, stats, dry_run, results):
                                 stats["added"] += 1
                         if done and not dry_run:
-                            self.db.mark_searched(site.id, local.infohash, day)
+                            for item in group:
+                                self.db.mark_searched(site.id, item.infohash, day)
             except SiteError as exc:
                 results.append(StepResult("error", f"{site.name}：{exc}"))
         return searched_sites
@@ -475,6 +482,7 @@ def load_locals(
                 tags=tags,
                 save_path=save_path,
                 files=tuple(nodes),
+                tracker=str(torrent.get("tracker") or ""),
             )
         )
     if missing > 8:
@@ -544,3 +552,42 @@ def _queries(name: str) -> list[str]:
     if fallback and fallback.lower() not in {q.lower() for q in out}:
         out.append(fallback)
     return out
+
+
+def _root_domain(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower().strip(".")
+    parts = host.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host
+
+
+def _group_locals_by_content(locals_: list[LocalTorrent]) -> list[list[LocalTorrent]]:
+    """按最大文件的 inode 将跨站同源任务归为一组，避免对同一部片重复搜多次。"""
+    grouped: dict[object, list[LocalTorrent]] = {}
+    order: list[object] = []
+    for item in locals_:
+        key: object = item.infohash
+        if item.files:
+            largest = max(item.files, key=lambda node: node.size)
+            if largest.abs_path:
+                try:
+                    st = os.stat(largest.abs_path)
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = (largest.abs_path, largest.size)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(item)
+    return [grouped[key] for key in order]
+
+
+def _group_already_on_site(group: list[LocalTorrent], site_id: str, site_domain: str) -> bool:
+    tag_marker = f"from-{site_id}".lower()
+    for item in group:
+        if any(tag.lower() == tag_marker for tag in item.tags):
+            return True
+        if site_domain and item.tracker and _root_domain(item.tracker) == site_domain:
+            return True
+    return False
