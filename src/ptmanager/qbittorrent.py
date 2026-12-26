@@ -176,10 +176,13 @@ class QbittorrentClient:
     def _login(self) -> None:
         if not self.username:
             return
-        response = self._client.post(
-            "/api/v2/auth/login",
-            data={"username": self.username, "password": self.password},
-        )
+        try:
+            response = self._client.post(
+                "/api/v2/auth/login",
+                data={"username": self.username, "password": self.password},
+            )
+        except httpx.HTTPError as exc:
+            raise QbError(f"无法连接 qBittorrent：{exc}") from exc
         body = response.text.strip()
         if response.status_code == 403:
             raise QbError("qBittorrent 拒绝访问（403）。请检查 WebUI 的主机白名单是否包含 127.0.0.1。")

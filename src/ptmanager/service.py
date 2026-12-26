@@ -71,6 +71,7 @@ def run_service(config_path: Path) -> None:
     notifier = Notifier(bot)
     health = HealthMonitor()
     scheduler = BackgroundScheduler()
+    restart_requested = threading.Event()
 
     def locked(kind: str, fn) -> list[StepResult]:
         current = store.get()
@@ -200,7 +201,7 @@ def run_service(config_path: Path) -> None:
     def manual_update() -> str:
         result = Updater(store.get()).run(manual=True)
         if result.restart:
-            _arm_restart(store, db, notifier, config_path, result, delay=1.5)
+            _arm_restart(store, db, notifier, restart_requested, result)
         return result.message
 
     def configure_text(text: str) -> str:
@@ -263,7 +264,7 @@ def run_service(config_path: Path) -> None:
         )
         if current.update.enabled:
             scheduler.add_job(
-                lambda: _update_job(store, db, notifier, config_path),
+                lambda: _update_job(store, db, notifier, restart_requested),
                 "interval",
                 minutes=current.update.interval_minutes,
                 id="update",
@@ -274,7 +275,7 @@ def run_service(config_path: Path) -> None:
                 replace_existing=True,
             )
         scheduler.add_job(
-            lambda: _health_job(store, db, health, notifier, config_path),
+            lambda: _health_job(store, db, health, notifier, restart_requested),
             "interval",
             seconds=max(60, current.scheduler.poll_seconds),
             id="health",
@@ -305,6 +306,19 @@ def run_service(config_path: Path) -> None:
                 replace_existing=True,
             )
 
+    def maybe_hot_restart() -> None:
+        if not restart_requested.is_set() and not _pending_path(store).is_file():
+            return
+        if db.active_locks():
+            return
+        root = _read_pending_root(store)
+        if not root:
+            restart_requested.clear()
+            return
+        log.info("主线程原地热切换至 %s（无需重启 Docker）", root)
+        scheduler.shutdown(wait=False)
+        restart_process(config_path, pythonpath_for(Path(root)))
+
     restarted_root = _clear_restart_flag(store)
     apply_jobs()
     scheduler.start()
@@ -319,6 +333,7 @@ def run_service(config_path: Path) -> None:
     log.info("已启动。在 Telegram 里给机器人发 /help")
     try:
         while True:
+            maybe_hot_restart()
             previous = store.get()
             applied, error = store.reload_if_changed()
             if error:
@@ -334,14 +349,15 @@ def run_service(config_path: Path) -> None:
                 last_revision = store.revision
             if not store.get().telegram.token:
                 commands_registered = False
-                time.sleep(2)
+                restart_requested.wait(timeout=2)
                 continue
             if not commands_registered:
                 commands_registered = bot.register_commands()
-            bot.poll_once(lambda user, text: execute(text, user, store, actions))
+            bot.poll_once(lambda user, text: execute(text, user, store, actions), timeout=15)
             if store.revision != last_revision:
                 apply_jobs()
                 last_revision = store.revision
+            maybe_hot_restart()
     except KeyboardInterrupt:
         log.info("停止")
     finally:
@@ -353,7 +369,7 @@ def _health_job(
     db: Database,
     health: HealthMonitor,
     notifier: Notifier,
-    config_path: Path,
+    restart_requested: threading.Event,
 ) -> None:
     current = store.get()
     qb_error = None
@@ -365,15 +381,23 @@ def _health_job(
     messages = health.observe(current, qb_error)
     if messages:
         notifier.send("\n".join(messages))
-    _finish_pending_restart(store, db, notifier, config_path)
+    if _pending_path(store).is_file() and not db.active_locks():
+        restart_requested.set()
 
 
-def _update_job(store: ConfigStore, db: Database, notifier: Notifier, config_path: Path) -> None:
-    _finish_pending_restart(store, db, notifier, config_path)
+def _update_job(
+    store: ConfigStore,
+    db: Database,
+    notifier: Notifier,
+    restart_requested: threading.Event,
+) -> None:
+    if _pending_path(store).is_file() and not db.active_locks():
+        restart_requested.set()
+        return
     result = Updater(store.get()).run()
     if result.restart:
         notifier.send(result.message)
-        _arm_restart(store, db, notifier, config_path, result, delay=0)
+        _arm_restart(store, db, notifier, restart_requested, result)
     elif result.level in {"warn", "error"}:
         notifier.emit([StepResult(result.level, result.message)])
 
@@ -382,10 +406,8 @@ def _arm_restart(
     store: ConfigStore,
     db: Database,
     notifier: Notifier,
-    config_path: Path,
+    restart_requested: threading.Event,
     result: UpdateResult,
-    *,
-    delay: float,
 ) -> None:
     flag = _pending_path(store)
     flag.parent.mkdir(parents=True, exist_ok=True)
@@ -393,32 +415,14 @@ def _arm_restart(
     if db.active_locks():
         notifier.send("有任务在运行，空闲后自动加载新版本")
         return
-
-    def go() -> None:
-        if db.active_locks():
-            return
-        restart_process(config_path, pythonpath_for(Path(result.root)))
-
-    if delay:
-        threading.Timer(delay, go).start()
-    else:
-        go()
+    restart_requested.set()
 
 
-def _finish_pending_restart(
-    store: ConfigStore,
-    db: Database,
-    notifier: Notifier,
-    config_path: Path,
-) -> None:
+def _read_pending_root(store: ConfigStore) -> str:
     flag = _pending_path(store)
-    if not flag.is_file() or db.active_locks():
-        return
-    root = flag.read_text(encoding="utf-8").strip()
-    if not root:
-        return
-    notifier.send("正在加载已下载的新版本")
-    restart_process(config_path, pythonpath_for(Path(root)))
+    if not flag.is_file():
+        return ""
+    return flag.read_text(encoding="utf-8").strip()
 
 
 def _clear_restart_flag(store: ConfigStore) -> Path | None:

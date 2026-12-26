@@ -81,3 +81,20 @@ def test_health_notifies_once_and_again_on_recovery(tmp_path):
     assert "qBittorrent已恢复" in recovered
     assert "硬链接目录已恢复" in recovered
     assert monitor.observe(config, None) == []
+
+
+def test_qb_login_connection_error_raises_qb_error():
+    import httpx
+    import pytest
+    from ptmanager.qbittorrent import QbError, QbittorrentClient
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    client = QbittorrentClient("http://127.0.0.1:9", "admin", "secret", timeout=1)
+    client._client = httpx.Client(base_url="http://127.0.0.1:9", transport=httpx.MockTransport(boom))
+    try:
+        with pytest.raises(QbError, match="无法连接 qBittorrent"):
+            client.version()
+    finally:
+        client.close()
