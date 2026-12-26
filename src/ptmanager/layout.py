@@ -10,7 +10,7 @@ from ptmanager.config import AppConfig
 from ptmanager.fsutil import same_inode
 from ptmanager.models import RESEED_CATEGORY, RESEED_TAG, StepResult
 from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, parse_episode, parse_release, sanitize_name
-from ptmanager.paths import map_save_path, split_rel, split_tags
+from ptmanager.paths import in_download_dir, map_save_path, split_rel, split_tags
 from ptmanager.qbittorrent import QbError
 
 log = logging.getLogger("ptmanager.layout")
@@ -135,6 +135,9 @@ class DownloadLayoutService:
             handled_hashes: set[str] = set()
             for entry in entries_all:
                 if not entry.infohash or entry.infohash in handled_hashes or not entry.files:
+                    continue
+                if not in_download_dir(entry.raw_save, self.config.paths.qb_prefix, self.config.paths.local_prefix):
+                    log.debug("跳过非配置下载目录任务布局整理《%s》：save_path=%s", entry.name, entry.raw_save)
                     continue
                 bare_videos = entry.bare_videos
                 if bare_videos:
@@ -580,7 +583,7 @@ def _candidate_download_roots(config: AppConfig, default_qb_save: str) -> list[P
     raw_dirs: list[str] = []
     if config.paths.local_prefix:
         raw_dirs.append(config.paths.local_prefix)
-    if default_qb_save:
+    if default_qb_save and in_download_dir(default_qb_save, config.paths.qb_prefix, config.paths.local_prefix):
         mapped = map_save_path(
             default_qb_save,
             config.paths.qb_prefix,

@@ -18,7 +18,7 @@ from ptmanager.models import (
     StepResult,
 )
 from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, is_bdmv, plan_layout
-from ptmanager.paths import map_save_path, split_rel, split_tags
+from ptmanager.paths import in_download_dir, map_save_path, split_rel, split_tags
 from ptmanager.tmdb import Identity, TmdbError
 
 log = logging.getLogger("ptmanager.library")
@@ -83,6 +83,10 @@ class LibraryService:
             if infohash.lower() in skipped_hashes:
                 continue
             name = str(torrent.get("name") or infohash or "未命名")
+            raw_save = str(torrent.get("save_path") or "")
+            if not in_download_dir(raw_save, self.config.paths.qb_prefix, self.config.paths.local_prefix):
+                log.debug("跳过非配置下载目录任务《%s》：save_path=%s", name, raw_save)
+                continue
             tags = set(split_tags(str(torrent.get("tags") or "")))
             category = str(torrent.get("category") or "")
             if self._skipped(tags, category):

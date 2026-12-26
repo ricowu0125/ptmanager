@@ -16,7 +16,7 @@ from ptmanager.models import (
     ParsedTorrent,
     StepResult,
 )
-from ptmanager.paths import map_save_path, safe_parts, split_rel, split_tags, unmap_save_path
+from ptmanager.paths import in_download_dir, map_save_path, safe_parts, split_rel, split_tags, unmap_save_path
 from ptmanager.qbittorrent import QbError
 from ptmanager.sites.nexusphp import NexusPHPAdapter, SiteError, is_placeholder
 from ptmanager.textutil import human_bytes
@@ -387,7 +387,10 @@ def load_locals(
         if float(torrent.get("progress") or 0) < 0.999:
             continue
         infohash = str(torrent.get("hash") or "").lower()
-        save_path = map_save_path(str(torrent.get("save_path") or ""), qb_prefix, local_prefix)
+        raw_save = str(torrent.get("save_path") or "")
+        if not in_download_dir(raw_save, qb_prefix, local_prefix):
+            continue
+        save_path = map_save_path(raw_save, qb_prefix, local_prefix)
         if not infohash or not save_path:
             missing += 1
             if missing <= 8:

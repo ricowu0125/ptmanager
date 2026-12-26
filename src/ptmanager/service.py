@@ -22,7 +22,7 @@ from ptmanager.library import LibraryService
 from ptmanager.llmconfig import configure
 from ptmanager.logutil import setup_logging, tail_log
 from ptmanager.models import HARDLINK_TAG, RESEED_TAG, StepResult
-from ptmanager.paths import split_tags
+from ptmanager.paths import in_download_dir, split_tags
 from ptmanager.qbittorrent import QbError, open_qb
 from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
@@ -170,6 +170,12 @@ def run_service(config_path: Path) -> None:
                 version = qb.version()
                 pending = 0
                 for torrent in qb.torrents("completed"):
+                    if not in_download_dir(
+                        str(torrent.get("save_path") or ""),
+                        current.paths.qb_prefix,
+                        current.paths.local_prefix,
+                    ):
+                        continue
                     tags = set(split_tags(str(torrent.get("tags") or "")))
                     if RESEED_TAG in tags or HARDLINK_TAG in tags:
                         continue

@@ -6,7 +6,7 @@ from pathlib import Path
 from ptmanager.config import AppConfig, HardlinkRule
 from ptmanager.fsutil import LinkError, place_link
 from ptmanager.models import RESEED_CATEGORY, RESEED_TAG, StepResult
-from ptmanager.paths import split_rel, split_tags
+from ptmanager.paths import in_download_dir, split_rel, split_tags
 
 
 class HardlinkService:
@@ -31,6 +31,13 @@ class HardlinkService:
         options = self.config.hardlink
 
         for torrent in qb.torrents(torrent_filter="completed"):
+            if not in_download_dir(
+                str(torrent.get("save_path") or ""),
+                self.config.paths.qb_prefix,
+                self.config.paths.local_prefix,
+            ):
+                skipped += 1
+                continue
             name = str(torrent.get("name") or torrent.get("hash") or "未命名")
             category = str(torrent.get("category") or "")
             tags = set(split_tags(str(torrent.get("tags") or "")))

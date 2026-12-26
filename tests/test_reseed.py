@@ -207,3 +207,20 @@ def test_wrapped_local_single_file_reseeds_bare_remote_into_subfolder(tmp_path):
     ReseedService(config, db).run(fake)
     assert len(fake.added) == 1
     assert fake.added[0]["save_path"] == "/downloads/Solo.2024"
+
+
+def test_reseed_load_locals_ignores_torrents_outside_configured_download_dir(tmp_path):
+    from ptmanager.reseed import load_locals
+
+    media = tmp_path / "Audio"
+    other = tmp_path / "Other"
+    write_file(media, "Movie/Movie.mkv", 100)
+    write_file(other, "App/installer.dmg", 100)
+
+    fake = FakeQB()
+    add_completed(fake, "m1", "Movie", "", media, [("Movie/Movie.mkv", 100)])
+    add_completed(fake, "o1", "App", "", other, [("App/installer.dmg", 100)])
+
+    locals_, notes = load_locals(fake, qb_prefix="", local_prefix=str(media))
+    assert [item.infohash for item in locals_] == ["m1"]
+    assert notes == []

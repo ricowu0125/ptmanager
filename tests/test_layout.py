@@ -298,3 +298,24 @@ def test_single_episode_tv_torrents_merge_into_one_season_folder(tmp_path):
     assert qb.renamed == []
     assert wrapped2 == set()
     assert results2 == []
+
+
+def test_layout_ignores_torrents_and_orphan_files_outside_configured_download_dir(tmp_path):
+    media_dir = tmp_path / "Audio"
+    other_dir = tmp_path / "Other"
+    media_dir.mkdir()
+    other_dir.mkdir()
+    write_file(other_dir, "Tutorial.2025.mkv", 50)
+    write_file(other_dir, "Orphan.Clip.mp4", 30)
+
+    qb = LayoutFakeQB(layout="Subfolder", save_path=str(other_dir), local_root=other_dir)
+    add_completed(qb, "other1", "Tutorial.2025", "", other_dir, [("Tutorial.2025.mkv", 50)])
+
+    config = AppConfig(paths=PathConfig(qb_prefix="", local_prefix=str(media_dir)))
+    results, wrapped = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+
+    assert wrapped == set()
+    assert qb.renamed == []
+    assert results == []
+    assert (other_dir / "Tutorial.2025.mkv").is_file()
+    assert (other_dir / "Orphan.Clip.mp4").is_file()

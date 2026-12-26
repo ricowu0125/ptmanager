@@ -231,3 +231,33 @@ def test_many_already_hardlinked_torrents_collapse_into_summary_line(tmp_path):
     results, _ready = _service(tmp_path, root, ExplodeIdentifier(), save).run(fake)
     assert len(results) == 1
     assert "已跳过 7 个" in results[0].message
+
+
+def test_torrents_outside_configured_download_dir_are_completely_ignored(tmp_path):
+    media_dir = tmp_path / "Audio"
+    other_dir = tmp_path / "Other"
+    sibling_dir = tmp_path / "AudioExtra"
+    root = tmp_path / "AudioHardlink"
+    for d in (media_dir, other_dir, sibling_dir, root):
+        d.mkdir()
+    write_file(other_dir, "大师版全家桶/setup.dmg", 16)
+    write_file(sibling_dir, "Clip.2025.mkv", 16)
+
+    fake = FakeQB()
+    add_completed(fake, "app1", "大师版全家桶", "", other_dir, [("大师版全家桶/setup.dmg", 16)])
+    add_completed(fake, "sib1", "Clip.2025", "", sibling_dir, [("Clip.2025.mkv", 16)])
+
+    class ExplodeIdentifier:
+        def identify(self, name, files):
+            raise AssertionError("非配置下载目录任务不应调用 TMDB")
+
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        hardlink=HardlinkConfig(root=str(root)),
+        paths=PathConfig(qb_prefix="", local_prefix=str(media_dir)),
+    )
+    results, ready = LibraryService(config, ExplodeIdentifier()).run(fake)
+    assert ready == []
+    assert fake.torrent("app1")["tags"] == ""
+    assert fake.torrent("sib1")["tags"] == ""
+    assert any("没有新的已完成任务" in item.message for item in results)

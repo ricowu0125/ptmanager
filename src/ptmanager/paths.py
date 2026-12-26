@@ -45,6 +45,29 @@ def unmap_save_path(local_path: str, qb_prefix: str, local_prefix: str) -> str:
     return local_path
 
 
+def in_download_dir(save_path: str, qb_prefix: str, local_prefix: str) -> bool:
+    """判断任务保存路径是否在用户配置的下载目录内；未配置下载目录时默认放行。"""
+    if not qb_prefix and not local_prefix:
+        return True
+    if not save_path:
+        return False
+    mapped = map_save_path(save_path, qb_prefix, local_prefix)
+    if local_prefix:
+        return _path_in_root(mapped, local_prefix)
+    return _path_in_root(save_path, qb_prefix)
+
+
+def _path_in_root(target: str, root: str) -> bool:
+    if not target or not root:
+        return False
+    try:
+        target_path = Path(target.replace("\\", "/")).expanduser().resolve(strict=False)
+        root_path = Path(root.replace("\\", "/")).expanduser().resolve(strict=False)
+        return target_path == root_path or target_path.is_relative_to(root_path)
+    except (OSError, ValueError):
+        return False
+
+
 def split_rel(value: str | None) -> tuple[str, ...] | None:
     parts: list[str] = []
     for part in re.split(r"[\\/]", value or ""):
