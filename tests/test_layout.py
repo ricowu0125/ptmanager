@@ -15,6 +15,7 @@ class LayoutFakeQB(FakeQB):
         self._local_root = local_root
         self.pref_updates: list[dict] = []
         self.renamed: list[tuple[str, str, str]] = []
+        self.relocated: list[tuple[list[str], str]] = []
 
     def preferences(self) -> dict:
         return dict(self._prefs)
@@ -22,6 +23,14 @@ class LayoutFakeQB(FakeQB):
     def set_preferences(self, values: dict) -> None:
         self.pref_updates.append(dict(values))
         self._prefs.update(values)
+
+    def set_location(self, infohashes: str | list[str], location: str) -> None:
+        hashes = infohashes.split("|") if isinstance(infohashes, str) else list(infohashes)
+        self.relocated.append((hashes, location))
+        for h in hashes:
+            item = self.torrent(h)
+            if item is not None:
+                item["save_path"] = location
 
     def rename_file(self, infohash: str, old_path: str, new_path: str) -> None:
         self.renamed.append((infohash, old_path, new_path))
@@ -196,3 +205,46 @@ def test_skips_orphan_tidy_if_qb_file_listing_failed_and_avoids_double_wrap(tmp_
     # 因有任务文件列表读取失败，磁盘上的 Legacy.mp4 不会被误动
     assert orphan.is_file()
     assert any("暂不整理磁盘历史裸视频" in item.message for item in results)
+
+
+def test_cross_seeded_shared_bare_video_uses_hardlink_and_set_location_safely(tmp_path):
+    down = tmp_path / "down"
+    down.mkdir()
+    src = write_file(down, "One.Battle.2025.mkv", 200)
+    media_link = tmp_path / "hardlink_copy.mkv"
+    os.link(src, media_link)
+
+    qb = LayoutFakeQB(layout="Subfolder", save_path="/downloads", local_root=down)
+    for h in ("t1", "t2", "t3"):
+        add_completed(qb, h, "One.Battle.2025", "", Path("/downloads"), [("One.Battle.2025.mkv", 200)])
+
+    config = AppConfig(
+        paths=PathConfig(qb_prefix="/downloads", local_prefix=str(down)),
+        qbittorrent=QbConfig(enforce_subfolder=True, tidy_orphans=True),
+    )
+
+    # 第一轮：预建同 inode 硬链接到子目录，统一 set_location，原裸文件暂留（不破坏异步迁移）
+    res1, wrapped1 = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+    target = down / "One.Battle.2025" / "One.Battle.2025.mkv"
+    assert target.is_file()
+    assert target.stat().st_ino == src.stat().st_ino == media_link.stat().st_ino
+    assert qb.renamed == []
+    assert len(qb.relocated) == 1
+    assert set(qb.relocated[0][0]) == {"t1", "t2", "t3"}
+    assert qb.relocated[0][1] == "/downloads/One.Battle.2025"
+    assert wrapped1 == {"t1", "t2", "t3"}
+    assert src.is_file()
+    assert any("迁移至子文件夹" in item.message for item in res1)
+
+    # 第二轮：所有共享任务均已在子目录，原裸硬链接不再被任何 qB 任务追踪且与子目录同 inode -> 安全清理
+    res2, wrapped2 = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+    assert wrapped2 == set()
+    assert not src.exists()
+    assert target.is_file()
+    assert target.stat().st_ino == media_link.stat().st_ino
+    assert any("已清理重复裸链接" in item.message for item in res2)
+
+    # 第三轮：完全幂等
+    res3, wrapped3 = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+    assert res3 == []
+    assert wrapped3 == set()

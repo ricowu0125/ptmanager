@@ -19,6 +19,7 @@ from ptmanager.health import HealthMonitor
 from ptmanager.layout import DownloadLayoutService
 from ptmanager.library import LibraryService
 from ptmanager.llmconfig import configure
+from ptmanager.logutil import setup_logging, tail_log
 from ptmanager.models import HARDLINK_TAG, RESEED_TAG, StepResult
 from ptmanager.paths import split_tags
 from ptmanager.qbittorrent import QbError, open_qb
@@ -59,6 +60,8 @@ class Notifier:
 def run_service(config_path: Path) -> None:
     store = ConfigStore(config_path)
     config = store.get()
+    log_path = setup_logging(Path(config.data_dir))
+    log.info("日志文件：%s，级别=%s", log_path, logging.getLevelName(logging.getLogger().level))
     if not config.telegram.token:
         log.warning("未配置 Telegram token。定时任务仍会运行，但发不出通知")
     if not config.telegram.allowed_user_ids:
@@ -212,6 +215,7 @@ def run_service(config_path: Path) -> None:
         reload=manual_reload,
         update=manual_update,
         configure=configure_text,
+        logs=lambda n: tail_log(log_path, n) if log_path else "日志文件未初始化",
     )
 
     def apply_jobs() -> None:

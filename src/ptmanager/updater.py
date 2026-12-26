@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -7,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ptmanager.config import AppConfig, UpdateConfig
+
+log = logging.getLogger("ptmanager.updater")
 
 
 class UpdateError(RuntimeError):
@@ -102,6 +105,14 @@ class Updater:
             local = self._rev(root, "HEAD")
             remote_ref = f"{options.remote}/{branch}"
             remote = self._rev(root, remote_ref)
+            log.debug(
+                "检查更新 root=%s branch=%s local=%s remote=%s running_from=%s",
+                root,
+                branch,
+                local[:7],
+                remote[:7],
+                running_from(root),
+            )
             if local == remote:
                 if pythonpath_for(root) and not running_from(root):
                     if freshly_cloned and _deps_differ_from_image(root):

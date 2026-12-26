@@ -15,6 +15,7 @@ from ptmanager.db import Database
 from ptmanager.hardlink import HardlinkService
 from ptmanager.layout import DownloadLayoutService
 from ptmanager.library import LibraryService
+from ptmanager.logutil import setup_logging
 from ptmanager.models import StepResult
 from ptmanager.qbittorrent import QbError, open_qb
 from ptmanager.reseed import ReseedService
@@ -24,10 +25,7 @@ from ptmanager.tmdb import TmdbClient
 
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
+    setup_logging()
     parser = argparse.ArgumentParser(prog="ptmanager", description="PT 签到、硬链接和辅种")
     parser.add_argument(
         "--config",
@@ -54,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         return _init(config_path)
 
     _load_dotenv(config_path)
+    setup_logging()
     config = _require_config(config_path)
     if args.cmd == "serve":
         return _serve(config, config_path)

@@ -66,6 +66,15 @@ class QbittorrentClient:
             data={"hash": infohash, "oldPath": old_path, "newPath": new_path},
         )
 
+    def set_location(self, infohashes: str | list[str], location: str) -> None:
+        self._ensure()
+        hashes = "|".join(infohashes) if isinstance(infohashes, list) else infohashes
+        self._request(
+            "POST",
+            "/api/v2/torrents/setLocation",
+            data={"hashes": hashes, "location": location},
+        )
+
     def torrents(self, torrent_filter: str | None = None) -> list[dict]:
         self._ensure()
         params = {}

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import time
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -12,6 +14,8 @@ from apscheduler.triggers.cron import CronTrigger
 
 from ptmanager.config import AppConfig, UpdateConfig, clean_cookie
 from ptmanager.store import ConfigStore, describe_config
+
+log = logging.getLogger("ptmanager.llm")
 
 
 class LlmError(RuntimeError):
@@ -123,10 +127,15 @@ class LlmClient:
             "thinking": {"type": "disabled"},
             "stream": False,
         }
+        started = time.monotonic()
+        log.info("请求模型拆分配置 model=%s input_len=%d", self.model, len(user))
         try:
             response = self._client.post("/chat/completions", json=payload)
         except httpx.HTTPError as exc:
+            log.warning("模型请求异常 model=%s err=%s", self.model, exc)
             raise LlmError(f"无法连接模型：{exc}") from exc
+        elapsed = time.monotonic() - started
+        log.info("模型响应 model=%s status=%d elapsed=%.2fs", self.model, response.status_code, elapsed)
         if response.status_code in {401, 403}:
             raise LlmError("模型 Key 无效")
         if response.status_code >= 400:
@@ -137,7 +146,13 @@ class LlmClient:
             raise LlmError("模型没有返回配置") from exc
         if not isinstance(body, dict):
             raise LlmError("模型没有返回配置")
-        return parse_model_json(_output_text(body))
+        parsed = parse_model_json(_output_text(body))
+        log.debug(
+            "模型拆分结果字段：%s，站点数=%d",
+            sorted(k for k, v in parsed.items() if v not in ("", None, [])),
+            len(parsed.get("sites") or []) if isinstance(parsed.get("sites"), list) else 0,
+        )
+        return parsed
 
 
 def configure(

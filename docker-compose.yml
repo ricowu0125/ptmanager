@@ -9,6 +9,7 @@ services:
       PT_CONFIG: /config/config.yaml
       PT_CHECKOUT: /opt/pt
       PT_REPOSITORY: ${PT_REPOSITORY:-https://github.com/ricowu0125/ptmanager.git}
+      PT_LOG_LEVEL: ${PT_LOG_LEVEL:-INFO}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
@@ -21,8 +22,8 @@ services:
       # 从 GitHub 拉下来的代码。热更新后直接替换容器内 Python 进程，无需重启 Docker。
       - pt-src:/opt/pt
       # 下载目录和硬链接目录必须在同一次挂载里，否则硬链接会失败。
-      # 路径不是 /volume1 时，改成你的父目录，例如 /share:/share。
-      - /volume1:/volume1
+      # 路径不是 /volume1 时，在本地 .env 里设置 PT_VOLUME_MOUNT，例如 /share/Public/Media:/share/Public/Media。
+      - ${PT_VOLUME_MOUNT:-/volume1:/volume1}
 
 volumes:
   pt-src:

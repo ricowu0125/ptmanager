@@ -142,3 +142,26 @@ def test_offset_persistence_and_chunked_replies_and_tidy_command(tmp_path):
     assert len(chunks) > 5
     assert all(len(chunk) <= 1000 for chunk in chunks)
     assert "\n".join(chunks) == long_text
+
+
+def test_logs_command_and_secret_scrubbing(tmp_path):
+    from ptmanager.logutil import scrub_log_text, tail_log
+
+    log_file = tmp_path / "ptmanager.log"
+    log_file.write_text(
+        "2026-12-26 INFO start bot123456:ABCDEFGHIJKLMNOPQRSTUV sk-1234567890abcdef123456\n"
+        "2026-12-26 INFO Cookie: uid=1; pass=secret\n",
+        encoding="utf-8",
+    )
+    out = tail_log(log_file, 10)
+    assert "ABCDEFGHIJKLMNOPQRSTUV" not in out
+    assert "sk-1234567890abcdef123456" not in out
+    assert "pass=secret" not in out
+    assert "bot***" in out
+    assert "sk-***" in out
+    assert scrub_log_text("url?api_key=mysecret123&x=1") == "url?api_key=***&x=1"
+
+    store = _store(tmp_path, [5])
+    actions = _actions()
+    actions.logs = lambda n: f"最近 {n} 行日志"
+    assert execute("/logs 25", 5, store, actions) == "最近 25 行日志"

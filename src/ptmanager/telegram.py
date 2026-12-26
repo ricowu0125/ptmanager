@@ -23,6 +23,7 @@ BOT_COMMANDS = [
     {"command": "config", "description": "查看当前配置（密钥脱敏）"},
     {"command": "sites", "description": "查看站点和 Cookie 状态"},
     {"command": "update", "description": "拉取 Git 新版本并热部署（无需重启 Docker）"},
+    {"command": "logs", "description": "查看最近运行和调试日志（可加行数）"},
     {"command": "reload", "description": "重新读取配置文件"},
     {"command": "help", "description": "查看帮助（也可直接发整段配置让 DeepSeek 拆分）"},
 ]
@@ -46,6 +47,7 @@ class TelegramBot:
             return False
         try:
             self._call(config, "setMyCommands", {"commands": BOT_COMMANDS}, timeout=15)
+            log.info("Telegram 菜单命令注册成功（共 %d 条）", len(BOT_COMMANDS))
             return True
         except httpx.HTTPError as exc:
             log.warning("Telegram 注册菜单命令失败：%s", exc)
@@ -88,11 +90,22 @@ class TelegramBot:
             text = self._extract_text(config, message, user_id)
             if not text:
                 continue
-            if not text.lstrip().startswith("/") and user_id in config.telegram.allowed_user_ids:
+            is_cmd = text.lstrip().startswith("/")
+            cmd_tag = text.strip().split()[0][:32] if is_cmd else f"text(len={len(text)})"
+            allowed = user_id in config.telegram.allowed_user_ids
+            log.info(
+                "收到 Telegram 消息 update_id=%d user_id=%d allowed=%s kind=%s",
+                update_id,
+                user_id,
+                allowed,
+                cmd_tag,
+            )
+            if not is_cmd and allowed:
                 self._send_typing(config, chat_id)
             reply = on_text(user_id, text)
             if reply:
-                self.send(reply, chat_id=chat_id)
+                ok = self.send(reply, chat_id=chat_id)
+                log.debug("已回复 user_id=%d len=%d ok=%s", user_id, len(reply), ok)
 
     def send(self, text: str, chat_id: int | None = None) -> bool:
         config = self.get_config()

@@ -23,6 +23,7 @@ HELP = """可用命令：
 /site search 站点id on或off
 /site remove 站点id
 /update 从 Git 仓库拉取新版本并热部署（无需重启 Docker）
+/logs 查看最近调试日志，可加行数如 /logs 50
 /set 项 值  修改配置并立即生效
 可设置：qb_url、download_path、qb_prefix、hardlink_path、tmdb_key
 /reload 重新读取配置文件
@@ -47,6 +48,7 @@ class CommandActions:
     update: Callable[[], str]
     configure: Callable[[str], str]
     tidy: Callable[[bool], str] | None = None
+    logs: Callable[[int], str] | None = None
 
 
 def parse_command(text: str) -> tuple[str, str]:
@@ -89,6 +91,13 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
         return actions.reload()
     if command == "update":
         return actions.update()
+    if command == "logs":
+        if actions.logs is None:
+            return "当前未启用日志查看"
+        count = 40
+        if arg.isdigit():
+            count = max(1, min(int(arg), 120))
+        return actions.logs(count)
     if command == "checkin":
         return actions.checkin(arg or None)
     if command == "link":
