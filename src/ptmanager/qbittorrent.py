@@ -37,10 +37,24 @@ class QbittorrentClient:
         self.close()
 
     def version(self) -> str:
-        self._login()
-        response = self._request("GET", "/api/v2/app/version")
-        self._version = response.text.strip()
-        return self._version
+        # 先试直连探测：若 qB 已开启本机/内网免登录（直接 200），无需强行提交账号密码
+        try:
+            probe = self._client.get("/api/v2/app/version")
+        except httpx.HTTPError as exc:
+            raise QbError(f"无法连接 qBittorrent：{exc}") from exc
+        if probe.status_code == 200 and probe.text.strip():
+            self._version = probe.text.strip()
+            return self._version
+        if probe.status_code == 403 and self.username:
+            self._login()
+            response = self._request("GET", "/api/v2/app/version")
+            self._version = response.text.strip()
+            return self._version
+        if probe.status_code == 403:
+            raise QbError("qBittorrent 拒绝访问（403）。请检查用户名密码，或确认 WebUI 主机白名单包含本机地址。")
+        raise QbError(
+            f"qBittorrent GET /api/v2/app/version 失败：HTTP {probe.status_code} {probe.text[:200]}"
+        )
 
     def preferences(self) -> dict:
         self._ensure()

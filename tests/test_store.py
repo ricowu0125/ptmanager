@@ -98,3 +98,24 @@ def test_qb_login_connection_error_raises_qb_error():
             client.version()
     finally:
         client.close()
+
+
+def test_qb_version_supports_lan_bypass_even_when_default_creds_present():
+    import httpx
+    from ptmanager.qbittorrent import QbittorrentClient
+
+    called = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url.path)
+        if request.url.path == "/api/v2/app/version":
+            return httpx.Response(200, text="v5.0.4")
+        raise AssertionError("免登录时不应该调用 auth/login")
+
+    client = QbittorrentClient("http://127.0.0.1:6363", "admin", "adminadmin", timeout=1)
+    client._client = httpx.Client(base_url="http://127.0.0.1:6363", transport=httpx.MockTransport(handler))
+    try:
+        assert client.version() == "v5.0.4"
+        assert called == ["/api/v2/app/version"]
+    finally:
+        client.close()

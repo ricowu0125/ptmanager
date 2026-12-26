@@ -34,7 +34,7 @@ _SYSTEM = """你是 PT 管理工具的配置拆分助手。用户会发来一句
 
 json 字段：
 - reply：给用户的一句中文
-- qb_url、qb_username、qb_password：qBittorrent 地址、用户名、密码
+- qb_url、qb_username、qb_password：qBittorrent 地址、用户名、密码（若用户说明免登录/不用账号密码，设 qb_no_auth 为 true）
 - download_path：本机/容器里的下载目录（如 /volume1/downloads）
 - qb_prefix：qBittorrent 里看到的下载路径前缀（如 /downloads；若用户只给了一个下载目录且未说明不同前缀，放进 download_path 即可）
 - hardlink_path：硬链接媒体库根目录（如 /volume1/media）
@@ -45,7 +45,7 @@ json 字段：
 - language：目录语言（zh 或 en）
 - checkin_cron：5 段 cron 签到时间
 - update_repository、update_branch、update_token：Git 更新仓库、分支、Token
-- reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans：可选布尔开关
+- reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans、qb_no_auth：可选布尔开关
 - sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、search（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。
 
 示例：{"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
@@ -190,14 +190,22 @@ def apply_config_patch(store: ConfigStore, patch: dict) -> list[str] | None:
     """返回变更说明。什么都没提到时返回 None，提到了但值相同返回空列表。"""
     fields = _normalize_fields(patch)
     bools = _normalize_bools(patch)
+    qb_no_auth = _optional_bool(patch.get("qb_no_auth")) is True
     sites = _normalize_sites(patch.get("sites"))
-    if not fields and not bools and not sites:
+    if not fields and not bools and not sites and not qb_no_auth:
         return None
     before = store.get()
 
     def mutate(raw: dict) -> None:
         _write_fields(raw, fields)
         _write_bools(raw, bools)
+        if qb_no_auth:
+            block = raw.get("qbittorrent")
+            if not isinstance(block, dict):
+                block = {}
+                raw["qbittorrent"] = block
+            block["username"] = ""
+            block["password"] = ""
         _write_sites(raw, sites)
 
     store.edit(mutate)
