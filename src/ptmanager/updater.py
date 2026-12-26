@@ -192,6 +192,7 @@ class Updater:
         url = f"https://api.github.com/repos/{owner}/{repo}/commits/{branch}"
         headers = {
             "Accept": "application/vnd.github+json",
+            "Cache-Control": "no-cache",
             "User-Agent": self.config.http.user_agent,
         }
         if self.config.update.token:
