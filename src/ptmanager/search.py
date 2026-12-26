@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import re
-from collections.abc import Callable
 
 from ptmanager.config import AppConfig, SiteConfig
 from ptmanager.db import Database
@@ -53,14 +54,25 @@ class SearchService:
         collected: list[SearchHit] = []
         seen: set[tuple[str, str]] = set()
         notes: list[StepResult] = []
-        for site in sites:
+
+        def query_site(site: SiteConfig) -> tuple[SiteConfig, list[SearchHit], str]:
             adapter = self._make_adapter(site)
             try:
                 with adapter.open_client() as client:
-                    hits = adapter.search(client, cleaned)
+                    return site, adapter.search(client, cleaned), ""
             except SiteError as exc:
                 log.warning("站点 %s 搜索《%s》失败：%s", site.id, cleaned, exc)
-                notes.append(StepResult("warn", f"{site.name} 搜索失败：{exc}"))
+                return site, [], f"{site.name} 搜索失败：{exc}"
+
+        if len(sites) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(sites))) as pool:
+                site_outcomes = list(pool.map(query_site, sites))
+        else:
+            site_outcomes = [query_site(sites[0])]
+
+        for site, hits, err in site_outcomes:
+            if err:
+                notes.append(StepResult("warn", err))
                 continue
             log.info("站点 %s 搜索《%s》返回 %d 条结果", site.id, cleaned, len(hits))
             for hit in hits:

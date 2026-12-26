@@ -361,7 +361,9 @@ def run_service(config_path: Path) -> None:
         notifier.send("⬇️ 正在下载种子并推送给 qBittorrent，请稍候...")
         return download_card(indices=indices, site_id=site_id, torrent_id=torrent_id)
 
-    def link_card(go: bool) -> BotReply:
+    def link_card(go: bool, *, announce: bool = False) -> BotReply:
+        if announce:
+            notifier.send("🔗 正在执行硬链接并检查辅种，请稍候..." if go else "🔗 正在预览硬链接，请稍候...")
         results = library(retry_errors=True, dry_run=not go)
         if go:
             return render_step_results("硬链接执行结果", "🔗", results)
@@ -369,7 +371,9 @@ def run_service(config_path: Path) -> None:
         confirm = ("▶️ 立即执行硬链接并辅种", "act:link_go") if has_action else None
         return render_step_results("硬链接预览", "🔗", results, confirm_button=confirm)
 
-    def tidy_card(go: bool) -> BotReply:
+    def tidy_card(go: bool, *, announce: bool = False) -> BotReply:
+        if announce:
+            notifier.send("🧹 正在整理下载目录，请稍候..." if go else "🧹 正在检查下载目录裸视频，请稍候...")
         results = tidy(dry_run=not go)
         if go:
             return render_step_results("下载目录整理结果", "🧹", results)
@@ -403,7 +407,10 @@ def run_service(config_path: Path) -> None:
             "正在后台跨站检索可辅种种子（已自动按体积初筛提速），扫描完成后会自动发结果卡片给你；期间可正常使用其他命令。",
         )
 
-    def checkin_card(site_id: str | None) -> BotReply:
+    def checkin_card(site_id: str | None, *, announce: bool = False) -> BotReply:
+        if announce:
+            target = f"（{site_id}）" if site_id else "（全部站点并发）"
+            notifier.send(f"✅ 正在执行站点签到{target}，请稍候...")
         return render_step_results("站点签到结果", "✅", checkin(site_id))
 
     def logs_card(count: int) -> BotReply:
@@ -537,18 +544,15 @@ def run_service(config_path: Path) -> None:
         if cb_data == "act:progress_refresh":
             return progress_card(edit_in_place=True)
         if cb_data == "act:checkin":
-            notifier.send("✅ 正在执行全部站点签到，请稍候...")
-            return checkin_card(None)
+            return checkin_card(None, announce=True)
         if cb_data == "act:link_preview":
-            return link_card(False)
+            return link_card(False, announce=True)
         if cb_data == "act:link_go":
-            notifier.send("🔗 正在执行硬链接并检查辅种，请稍候...")
-            return link_card(True)
+            return link_card(True, announce=True)
         if cb_data == "act:tidy_preview":
-            return tidy_card(False)
+            return tidy_card(False, announce=True)
         if cb_data == "act:tidy_go":
-            notifier.send("🧹 正在整理下载目录，请稍候...")
-            return tidy_card(True)
+            return tidy_card(True, announce=True)
         if cb_data == "act:reseed_preview":
             return reseed_card(False)
         if cb_data == "act:reseed_go":
@@ -569,9 +573,9 @@ def run_service(config_path: Path) -> None:
 
     actions = CommandActions(
         status=status_card,
-        checkin=checkin_card,
-        link=link_card,
-        tidy=tidy_card,
+        checkin=lambda site: checkin_card(site, announce=True),
+        link=lambda go: link_card(go, announce=True),
+        tidy=lambda go: tidy_card(go, announce=True),
         reseed=reseed_card,
         reload=manual_reload,
         update=manual_update,

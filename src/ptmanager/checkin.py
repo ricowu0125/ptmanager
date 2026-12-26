@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Callable
 
@@ -41,13 +42,21 @@ class CheckinService:
 
         results: list[StepResult] = []
         counts = {"ok": 0, "already": 0, "failed": 0, "skipped": 0}
-        sent_request = False
-        for site in sites:
-            if sent_request and self.config.checkin.pause_seconds:
-                time.sleep(self.config.checkin.pause_seconds)
-            status, message, sent_request = self._one(site)
-            counts[status] = counts.get(status, 0) + 1
-            self._record(site, status, message, results)
+        # 多个不同站点并发签到，避免单站慢响应阻塞其他站；测试注入单 client_factory 时保持顺序
+        if len(sites) > 1 and self.client_factory is None:
+            with ThreadPoolExecutor(max_workers=min(4, len(sites))) as pool:
+                outcomes = list(pool.map(self._one, sites))
+            for site, (status, message, _sent) in zip(sites, outcomes):
+                counts[status] = counts.get(status, 0) + 1
+                self._record(site, status, message, results)
+        else:
+            sent_request = False
+            for site in sites:
+                if sent_request and self.config.checkin.pause_seconds:
+                    time.sleep(self.config.checkin.pause_seconds)
+                status, message, sent_request = self._one(site)
+                counts[status] = counts.get(status, 0) + 1
+                self._record(site, status, message, results)
         results.append(
             StepResult(
                 "info",

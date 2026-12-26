@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -212,26 +214,32 @@ class ReseedService:
         day = today_text(self.config.scheduler.timezone)
         searched_sites: list[str] = []
         now_mono = time.monotonic()
-        for site in sites:
-            if stats["added"] >= budget:
-                break
+        state_lock = threading.Lock()
+
+        def scan_site(site: SiteConfig) -> None:
+            with state_lock:
+                if stats["added"] >= budget:
+                    return
             if not site.cookie:
-                results.append(StepResult("warn", f"{site.name} 未配置 Cookie，跳过辅种搜索"))
-                continue
+                with state_lock:
+                    results.append(StepResult("warn", f"{site.name} 未配置 Cookie，跳过辅种搜索"))
+                return
             if respect_cooldown and _SITE_COOLDOWN_UNTIL.get(site.id, 0.0) > now_mono:
                 log.debug("站点 %s 处于网络故障冷却期，本轮后台辅种暂跳过", site.id)
-                continue
+                return
             site_domain = _root_domain(site.url)
             searched = 0
             adapter = self._make_adapter(site)
             try:
                 with adapter.open_client() as client:
                     for group in groups:
-                        if stats["added"] >= budget or searched >= self.config.reseed.max_locals_per_run:
+                        with state_lock:
+                            if stats["added"] >= budget:
+                                break
+                        if searched >= self.config.reseed.max_locals_per_run:
                             break
                         if all(self.db.searched(site.id, item.infohash, day) for item in group):
                             continue
-                        # 若同一份本地文件已在当前站点做种（来源标签匹配或同 tracker 主域名），直接跳过，避免浪费请求
                         if _group_already_on_site(group, site.id, site_domain):
                             if not dry_run:
                                 for item in group:
@@ -239,15 +247,17 @@ class ReseedService:
                             continue
                         local = group[0]
                         searched += 1
-                        if site.name not in searched_sites:
-                            searched_sites.append(site.name)
+                        with state_lock:
+                            if site.name not in searched_sites:
+                                searched_sites.append(site.name)
                         hits = []
                         failed_site = False
                         for query_text in _queries(local.name):
                             try:
                                 hits = adapter.search(client, query_text)
                             except SiteError as exc:
-                                results.append(StepResult("error", f"{site.name} 搜索《{local.name}》失败：{exc}"))
+                                with state_lock:
+                                    results.append(StepResult("error", f"{site.name} 搜索《{local.name}》失败：{exc}"))
                                 _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _SITE_COOLDOWN_SECONDS
                                 failed_site = True
                                 break
@@ -269,29 +279,44 @@ class ReseedService:
                         )
                         done = True
                         for hit in candidates:
-                            if stats["added"] >= budget:
-                                done = False
-                                break
+                            with state_lock:
+                                if stats["added"] >= budget:
+                                    done = False
+                                    break
                             try:
                                 data = self._download(adapter, client, site.id, hit)
                             except SiteError as exc:
-                                results.append(StepResult("warn", f"{site.name} #{hit.torrent_id}：{exc}"))
+                                with state_lock:
+                                    results.append(StepResult("warn", f"{site.name} #{hit.torrent_id}：{exc}"))
                                 self._pause()
                                 continue
                             self._pause()
                             try:
                                 parsed = parse_torrent(data)
                             except ValueError as exc:
-                                results.append(StepResult("warn", f"{site.name} #{hit.torrent_id} 不是有效种子：{exc}"))
+                                with state_lock:
+                                    results.append(StepResult("warn", f"{site.name} #{hit.torrent_id} 不是有效种子：{exc}"))
                                 continue
-                            if self._consider(qb, locals_, parsed, data, site.id, stats, dry_run, results):
-                                stats["added"] += 1
+                            with state_lock:
+                                if stats["added"] >= budget:
+                                    done = False
+                                    break
+                                if self._consider(qb, locals_, parsed, data, site.id, stats, dry_run, results):
+                                    stats["added"] += 1
                         if done and not dry_run:
                             for item in group:
                                 self.db.mark_searched(site.id, item.infohash, day)
             except SiteError as exc:
                 _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _SITE_COOLDOWN_SECONDS
-                results.append(StepResult("error", f"{site.name}：{exc}"))
+                with state_lock:
+                    results.append(StepResult("error", f"{site.name}：{exc}"))
+
+        if len(sites) > 1 and self._adapter_factory is None:
+            with ThreadPoolExecutor(max_workers=min(3, len(sites))) as pool:
+                list(pool.map(scan_site, sites))
+        else:
+            for site in sites:
+                scan_site(site)
         return searched_sites
 
     def _make_adapter(self, site: SiteConfig) -> NexusPHPAdapter:

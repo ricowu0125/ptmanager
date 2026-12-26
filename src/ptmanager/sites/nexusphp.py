@@ -561,8 +561,9 @@ class _AutoProxyClient:
         existing = self._clients.get(proxy)
         if existing is not None:
             return existing
+        connect_timeout = min(8.0, float(self.timeout))
         created = httpx.Client(
-            timeout=self.timeout,
+            timeout=httpx.Timeout(self.timeout, connect=connect_timeout),
             follow_redirects=True,
             trust_env=False,
             proxy=proxy,
