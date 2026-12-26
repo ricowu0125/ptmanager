@@ -248,3 +248,53 @@ def test_cross_seeded_shared_bare_video_uses_hardlink_and_set_location_safely(tm
     res3, wrapped3 = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
     assert res3 == []
     assert wrapped3 == set()
+
+
+def test_single_episode_tv_torrents_merge_into_one_season_folder(tmp_path):
+    down = tmp_path / "down"
+    down.mkdir()
+    # 场景 1：已有两个被按单集建出独立目录的剧集任务（类似 Harry.Potter.S01E01/ 和 S01E02/）
+    ep1_dir = "Harry.Potter.S01E01.2160p.AMZN.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX"
+    ep2_dir = "Harry.Potter.S01E02.2160p.AMZN.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX"
+    ep1_file = f"{ep1_dir}.mkv"
+    ep2_file = f"{ep2_dir}.mkv"
+    ep3_file = "Harry.Potter.S01E03.2160p.AMZN.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX.mkv"
+    write_file(down, f"{ep1_dir}/{ep1_file}", 100)
+    write_file(down, f"{ep2_dir}/{ep2_file}", 100)
+    # 场景 2：新下载的裸单集 S01E03
+    write_file(down, ep3_file, 100)
+    # 场景 3：整季合集文件夹不应被改动
+    write_file(down, "Formula.1.S02.2020/Ep01.mkv", 50)
+    write_file(down, "Formula.1.S02.2020/Ep02.mkv", 50)
+
+    qb = LayoutFakeQB(layout="Subfolder", save_path="/downloads", local_root=down)
+    add_completed(qb, "h1", ep1_dir, "", Path("/downloads"), [(f"{ep1_dir}/{ep1_file}", 100)])
+    add_completed(qb, "h2", ep2_dir, "", Path("/downloads"), [(f"{ep2_dir}/{ep2_file}", 100)])
+    add_completed(qb, "h3", "Harry.Potter.S01E03", "", Path("/downloads"), [(ep3_file, 100)])
+    add_completed(
+        qb,
+        "pack",
+        "Formula.1.S02.2020",
+        "",
+        Path("/downloads"),
+        [("Formula.1.S02.2020/Ep01.mkv", 50), ("Formula.1.S02.2020/Ep02.mkv", 50)],
+    )
+
+    config = AppConfig(paths=PathConfig(qb_prefix="/downloads", local_prefix=str(down)))
+    results, wrapped = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+
+    assert wrapped == {"h1", "h2", "h3"}
+    assert (down / "Harry Potter S01" / ep1_file).is_file()
+    assert (down / "Harry Potter S01" / ep2_file).is_file()
+    assert (down / "Harry Potter S01" / ep3_file).is_file()
+    assert not (down / ep1_dir).exists()
+    assert not (down / ep2_dir).exists()
+    assert (down / "Formula.1.S02.2020" / "Ep01.mkv").is_file()
+    assert any("归并至季文件夹：Harry Potter S01/" in item.message for item in results)
+
+    # 第二轮幂等：不再重复移动
+    qb.renamed.clear()
+    results2, wrapped2 = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+    assert qb.renamed == []
+    assert wrapped2 == set()
+    assert results2 == []

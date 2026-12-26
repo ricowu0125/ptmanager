@@ -9,7 +9,7 @@ from pathlib import Path
 from ptmanager.config import AppConfig
 from ptmanager.fsutil import same_inode
 from ptmanager.models import RESEED_CATEGORY, RESEED_TAG, StepResult
-from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, sanitize_name
+from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, parse_episode, parse_release, sanitize_name
 from ptmanager.paths import map_save_path, split_rel, split_tags
 from ptmanager.qbittorrent import QbError
 
@@ -137,18 +137,28 @@ class DownloadLayoutService:
                 if not entry.infohash or entry.infohash in handled_hashes or not entry.files:
                     continue
                 bare_videos = entry.bare_videos
-                if not bare_videos:
+                if bare_videos:
+                    # 收集和本任务共享同一裸文件的全部 qB 任务（如 IYUU/辅种多任务共享同一裸 mkv）
+                    group = _collect_shared_group(entry, owners_by_path)
+                    group_hashes = {item.infohash for item in group}
+                    handled_hashes.update(group_hashes)
+
+                    if len(group) == 1:
+                        self._wrap_single(qb, entry, tracked_paths, wrapped_hashes, results, dry_run=dry_run)
+                    else:
+                        self._wrap_shared_group(qb, group, tracked_paths, wrapped_hashes, results, dry_run=dry_run)
                     continue
 
-                # 收集和本任务共享同一裸文件的全部 qB 任务（如 IYUU/辅种多任务共享同一裸 mkv）
-                group = _collect_shared_group(entry, owners_by_path)
-                group_hashes = {item.infohash for item in group}
-                handled_hashes.update(group_hashes)
-
-                if len(group) == 1:
-                    self._wrap_single(qb, entry, tracked_paths, wrapped_hashes, results, dry_run=dry_run)
-                else:
-                    self._wrap_shared_group(qb, group, tracked_paths, wrapped_hashes, results, dry_run=dry_run)
+                # 已套文件夹的单集剧集任务（例如 qB Subfolder 按单集名建的 S01E01/ 和 S01E02/），合并进同一个剧集季文件夹
+                self._consolidate_single_episode(
+                    qb,
+                    entry,
+                    owners_by_path,
+                    tracked_paths,
+                    wrapped_hashes,
+                    results,
+                    dry_run=dry_run,
+                )
 
         if tidy_orphans:
             if not complete_inventory:
@@ -180,7 +190,13 @@ class DownloadLayoutService:
 
         bare_videos = entry.bare_videos
         primary_video = max(bare_videos, key=lambda item: (item[2], item[1][0]))
-        preferred_base = entry.name if len(bare_videos) > 1 and entry.name else Path(primary_video[1][0]).stem
+        season_folder = _season_folder_for_single_episode(primary_video[1][0]) if len(bare_videos) == 1 else None
+        if season_folder:
+            preferred_base = season_folder
+        elif len(bare_videos) > 1 and entry.name:
+            preferred_base = entry.name
+        else:
+            preferred_base = Path(primary_video[1][0]).stem
         folder = _choose_folder_name(
             preferred_base,
             entry.name,
@@ -220,6 +236,83 @@ class DownloadLayoutService:
         elif renamed_any:
             wrapped_hashes.add(entry.infohash)
             results.append(StepResult("ok", f"已将 qB 任务《{entry.name}》套入文件夹：{folder}/（不影响做种）"))
+
+    def _consolidate_single_episode(
+        self,
+        qb,
+        entry: _TorrentEntry,
+        owners_by_path: dict[Path, list[_TorrentEntry]],
+        tracked_paths: set[Path],
+        wrapped_hashes: set[str],
+        results: list[StepResult],
+        *,
+        dry_run: bool,
+    ) -> None:
+        if RESEED_TAG in entry.tags or entry.category == RESEED_CATEGORY:
+            return
+        if _is_busy(entry.state):
+            return
+        if any(len(parts) < 2 for _raw, parts, _size in entry.files):
+            return
+        top_dirs = {parts[0] for _raw, parts, _size in entry.files}
+        if len(top_dirs) != 1:
+            return
+        top_dir = next(iter(top_dirs))
+        # 只合并以单集命名的文件夹（如 Harry.Potter.S01E01...），绝不改动整季合集文件夹
+        if parse_episode(top_dir) is None:
+            return
+        videos = [item for item in entry.files if Path(item[1][-1]).suffix.lower() in VIDEO_SUFFIXES]
+        if len(videos) != 1:
+            return
+        target_folder = _season_folder_for_single_episode(videos[0][1][-1])
+        if not target_folder or target_folder.lower() == top_dir.lower():
+            return
+        if entry.mapped_save:
+            for _raw, parts, _size in entry.files:
+                abs_path = Path(entry.mapped_save, *parts).resolve(strict=False)
+                if len(owners_by_path.get(abs_path, ())) > 1:
+                    log.debug("单集任务 %s 与其他任务共享文件，跳过目录归并", entry.infohash[:8])
+                    return
+            target_dir = Path(entry.mapped_save) / target_folder
+            if target_dir.is_file():
+                return
+            for _raw, parts, _size in entry.files:
+                dest = target_dir.joinpath(*parts[1:])
+                if dest.exists() or dest.is_symlink():
+                    results.append(
+                        StepResult("warn", f"《{entry.name}》无法归并至 {target_folder}/：目标已有同名文件")
+                    )
+                    return
+
+        if dry_run:
+            wrapped_hashes.add(entry.infohash)
+            results.append(StepResult("ok", f"将把单集任务《{entry.name}》归并至季文件夹：{target_folder}/"))
+            return
+
+        if not hasattr(qb, "rename_file"):
+            return
+
+        renamed_any = False
+        failed_msg = ""
+        for raw_name, parts, _size in entry.files:
+            sub_rel = "/".join(parts[1:])
+            new_path = f"{target_folder}/{sub_rel}"
+            try:
+                log.debug("consolidate episode hash=%s %s -> %s", entry.infohash[:8], raw_name, new_path)
+                qb.rename_file(entry.infohash, raw_name, new_path)
+                renamed_any = True
+                if entry.mapped_save:
+                    _remember_tracked(tracked_paths, Path(entry.mapped_save, target_folder, *parts[1:]))
+            except QbError as exc:
+                failed_msg = str(exc)
+                break
+        if failed_msg:
+            results.append(StepResult("warn", f"《{entry.name}》归并季文件夹未完成：{failed_msg}"))
+        elif renamed_any:
+            wrapped_hashes.add(entry.infohash)
+            if entry.mapped_save:
+                _remove_empty_dir(Path(entry.mapped_save) / top_dir)
+            results.append(StepResult("ok", f"已将单集任务《{entry.name}》归并至季文件夹：{target_folder}/（不影响做种）"))
 
     def _wrap_shared_group(
         self,
@@ -373,8 +466,9 @@ class DownloadLayoutService:
         results: list[StepResult] = []
         moved_subs: set[Path] = set()
         for video in videos:
+            preferred = _season_folder_for_single_episode(video.name) or video.stem
             folder = _choose_folder_name(
-                video.stem,
+                preferred,
                 video.name,
                 mapped_save=str(root),
                 bare_names={video.name},
@@ -439,6 +533,26 @@ class DownloadLayoutService:
             extra = f"（含 {moved_count} 个字幕）" if moved_count else ""
             results.append(StepResult("ok", f"已整理历史裸视频：{video.name} → {folder}/{video.name}{extra}"))
         return results
+
+
+def _season_folder_for_single_episode(filename: str) -> str | None:
+    episode = parse_episode(filename)
+    if episode is None:
+        return None
+    season, _number = episode
+    title, _year = parse_release(filename)
+    cleaned = sanitize_name(title)
+    if not cleaned or cleaned == "未命名":
+        return None
+    return f"{cleaned} S{season:02d}"
+
+
+def _remove_empty_dir(path: Path) -> None:
+    try:
+        if path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+    except OSError:
+        return
 
 
 def _collect_shared_group(
