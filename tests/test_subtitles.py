@@ -286,3 +286,164 @@ def test_assrt_zip_extraction_and_library_hardlink_auto_subtitle_integration(tmp
     assert "secret-assrt-tok-123" not in reply
     assert execute("/sub go 沙丘", 1, store, actions) == "SUB:go 沙丘"
     assert "secret-assrt-tok-123" not in scrub_log_text("GET /v1/sub/search?token=secret-assrt-tok-123&q=dune")
+
+
+def _ts_packet(pid: int, payload: bytes, *, pusi: bool = False, pcr_base: int | None = None) -> bytes:
+    header = bytearray(4)
+    header[0] = 0x47
+    header[1] = (0x40 if pusi else 0x00) | ((pid >> 8) & 0x1F)
+    header[2] = pid & 0xFF
+    af = b""
+    if pcr_base is not None:
+        pcr_bytes = bytes(
+            [
+                (pcr_base >> 25) & 0xFF,
+                (pcr_base >> 17) & 0xFF,
+                (pcr_base >> 9) & 0xFF,
+                (pcr_base >> 1) & 0xFF,
+                ((pcr_base & 1) << 7) | 0x7E,
+                0x00,
+            ]
+        )
+        af_body = bytes([0x10]) + pcr_bytes  # PCR flag set
+        af = bytes([len(af_body)]) + af_body
+    if af and payload:
+        afc = 3
+    elif af:
+        afc = 2
+    else:
+        afc = 1
+    header[3] = (afc << 4) | 0x00
+    pkt = bytes(header) + af + payload
+    return pkt[:188].ljust(188, b"\xff")
+
+
+def _make_ts_or_m2ts(path: Path, *, m2ts: bool, stream_type: int, desc: bytes, duration_sec: int) -> Path:
+    # PAT: program 1 -> PMT PID 0x0100
+    pat_sec = bytearray([0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00]) + b"\x00\x00\x00\x00"
+    pat_pkt = _ts_packet(0x0000, b"\x00" + bytes(pat_sec), pusi=True)
+
+    # PMT: PCR PID 0x1011, one subtitle elementary stream PID 0x1200
+    es_entry = bytes([stream_type, 0xF2, 0x00, (len(desc) >> 8) & 0x0F, len(desc) & 0xFF]) + desc
+    pmt_body = bytes([0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x11, 0xF0, 0x00]) + es_entry + b"\x00\x00\x00\x00"
+    sec_len = len(pmt_body)
+    pmt_sec = bytes([0x02, 0xB0 | ((sec_len >> 8) & 0x0F), sec_len & 0xFF]) + pmt_body
+    pmt_pkt = _ts_packet(0x0100, b"\x00" + pmt_sec, pusi=True)
+
+    pcr_start = _ts_packet(0x1011, b"", pcr_base=90_000 * 10)
+    filler = _ts_packet(0x1FFF, b"\xff" * 184)
+    pcr_end = _ts_packet(0x1011, b"", pcr_base=90_000 * (10 + duration_sec))
+    packets = [pat_pkt, pmt_pkt, pcr_start, filler, filler, pcr_end]
+    prefix = b"\x00\x00\x00\x00" if m2ts else b""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"".join(prefix + p for p in packets))
+    return path
+
+
+def _riff_chunk(fourcc: bytes, body: bytes) -> bytes:
+    pad = b"\x00" if len(body) % 2 else b""
+    return fourcc + struct.pack("<I", len(body)) + body + pad
+
+
+def _make_avi(path: Path, *, duration_sec: int, sub_name: str) -> Path:
+    # avih: 25 fps -> 40000 usec/frame
+    avih = _riff_chunk(b"avih", struct.pack("<5I", 40_000, 0, 0, 0, duration_sec * 25) + b"\x00" * 36)
+    strh = _riff_chunk(b"strh", b"txts" + b"xsub" + b"\x00" * 48)
+    strn = _riff_chunk(b"strn", sub_name.encode("utf-8") + b"\x00")
+    strl = _riff_chunk(b"LIST", b"strl" + strh + strn)
+    hdrl = _riff_chunk(b"LIST", b"hdrl" + avih + strl)
+    riff = _riff_chunk(b"RIFF", b"AVI " + hdrl)
+    path.write_bytes(riff)
+    return path
+
+
+def _make_asf(path: Path, *, duration_sec: int) -> Path:
+    file_props_guid = b"\xa1\xdc\xab\x8c\x47\xa9\xcf\x11\x8e\xe4\x00\xc0\x0c\x20\x53\x65"
+    hdr_guid = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+    preroll_ms = 3000
+    play_dur = (duration_sec + 3) * 10_000_000
+    body = b"\x00" * 40 + struct.pack("<Q", play_dur) + b"\x00" * 8 + struct.pack("<Q", preroll_ms) + b"\x00" * 16
+    fp_obj = file_props_guid + struct.pack("<Q", 24 + len(body)) + body
+    hdr = hdr_guid + struct.pack("<Q", 30 + len(fp_obj)) + struct.pack("<I2B", 1, 1, 2) + fp_obj
+    path.write_bytes(hdr)
+    return path
+
+
+def _make_flv(path: Path, *, duration_sec: float) -> Path:
+    meta = b"\x02\x00\x0aonMetaData\x08\x00\x00\x00\x01\x00\x08duration\x00" + struct.pack(">d", duration_sec)
+    tag = bytes([18]) + len(meta).to_bytes(3, "big") + b"\x00\x00\x00\x00\x00\x00\x00" + meta
+    path.write_bytes(b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00" + tag)
+    return path
+
+
+def test_probe_media_supports_ts_m2ts_avi_wmv_flv_and_mks_vtt_external(tmp_path):
+    # 1. 标准 188B HDTV .ts 含 DVB 中文字幕 (tag 0x59)
+    ts_file = _make_ts_or_m2ts(
+        tmp_path / "show.ts",
+        m2ts=False,
+        stream_type=0x06,
+        desc=bytes([0x59, 0x08]) + b"chi\x10\x00\x01\x00\x01",
+        duration_sec=2700,
+    )
+    p_ts = probe_media(ts_file)
+    assert p_ts.has_chinese_subtitle is True
+    assert abs((p_ts.duration_seconds or 0) - 2700.0) < 2.0
+
+    # 2. 192B 蓝光 .m2ts 含 HDMV PGS 中文字幕 (stream_type 0x90 + tag 0x0A)
+    m2ts_file = _make_ts_or_m2ts(
+        tmp_path / "remux.m2ts",
+        m2ts=True,
+        stream_type=0x90,
+        desc=bytes([0x0A, 0x04]) + b"zho\x00",
+        duration_sec=7200,
+    )
+    p_m2ts = probe_media(m2ts_file)
+    assert p_m2ts.has_chinese_subtitle is True
+    assert abs((p_m2ts.duration_seconds or 0) - 7200.0) < 2.0
+
+    # 3. RIFF .avi 含内封中文字幕轨与片长
+    avi_file = _make_avi(tmp_path / "classic.avi", duration_sec=5400, sub_name="简体中文字幕")
+    p_avi = probe_media(avi_file)
+    assert p_avi.has_chinese_subtitle is True
+    assert abs((p_avi.duration_seconds or 0) - 5400.0) < 2.0
+
+    # 4. ASF .wmv 与 .flv 片长探测
+    wmv_file = _make_asf(tmp_path / "clip.wmv", duration_sec=3600)
+    assert abs((probe_media(wmv_file).duration_seconds or 0) - 3600.0) < 2.0
+
+    flv_file = _make_flv(tmp_path / "stream.flv", duration_sec=1800.5)
+    assert abs((probe_media(flv_file).duration_seconds or 0) - 1800.5) < 1.0
+
+    # 5. 外挂 .vtt 与 .mks 中文字幕识别
+    rmvb = tmp_path / "老电影 (1998).rmvb"
+    rmvb.write_bytes(b"rmvb-data")
+    vtt = tmp_path / "老电影 (1998).vtt"
+    vtt.write_text("WEBVTT\n\n00:00:01.000 --> 00:00:04.000\n这是一段外挂中文字幕内容\n", encoding="utf-8")
+    assert find_external_chinese_subtitle(rmvb) == vtt
+
+    ts_vid = tmp_path / "剧场版 (2020).ts"
+    ts_vid.write_bytes(b"ts-data")
+    mks = _make_mkv(tmp_path / "剧场版 (2020).mks", duration_sec=5400.0, tracks=[(17, "chi", "简体")])
+    assert find_external_chinese_subtitle(ts_vid) == mks
+
+
+def test_backfill_handles_all_video_formats_and_skips_only_disc_structures(tmp_path):
+    lib = tmp_path / "lib"
+    # 独立非 mkv/mp4 视频（.rmvb / .avi / .ts / 独立 Remux .m2ts）都应纳入扫描
+    write_file(lib, "无间道 (2002)/无间道 (2002).rmvb", 64)
+    write_file(lib, "老友记 (1994)/Season 1/老友记 S01E01.avi", 64)
+    write_file(lib, "独立重混 (2023)/独立重混 (2023).m2ts", 64)
+    # 蓝光 BDMV / DVD VIDEO_TS / ISO 原盘应跳过
+    write_file(lib, "爆裂鼓手 (2014)/BDMV/STREAM/00001.m2ts", 64)
+    write_file(lib, "霸王别姬 (1993)/VIDEO_TS/VTS_01_1.VOB", 64)
+    write_file(lib, "寻梦环游记 (2017)/寻梦环游记 (2017).iso", 64)
+
+    cfg = AppConfig(data_dir=str(tmp_path / "data"), subtitles=SubtitlesConfig(enabled=True))
+    results = SubtitleService(cfg).backfill_library(lib, dry_run=True)
+    text = "\n".join(r.message for r in results)
+    assert "无间道 (2002).rmvb" in text
+    assert "老友记 S01E01.avi" in text
+    assert "独立重混 (2023).m2ts" in text
+    assert "00001.m2ts" not in text
+    assert "VTS_01_1.VOB" not in text
+    assert ".iso" not in text

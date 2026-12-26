@@ -40,7 +40,7 @@ class _TorrentEntry:
 
 
 class DownloadLayoutService:
-    """防止下载根目录出现裸 mkv/mp4 等视频文件，并安全整理已有 qB 任务（含多任务辅种共享）与历史遗留裸视频。"""
+    """防止下载根目录出现裸视频文件（覆盖 30 种常见视频后缀），并安全整理已有 qB 任务（含多任务辅种共享）与历史遗留裸视频。"""
 
     def __init__(self, config: AppConfig, *, min_orphan_age_seconds: float = 60.0):
         self.config = config

@@ -7,7 +7,7 @@ qbittorrent:
   username: "admin"
   password: "adminadmin"   # qBittorrent WebUI 密码。如果本机已免登录，两项都留空。
   enforce_subfolder: true  # 自动把 qB 全局布局设为「创建子文件夹」，并给已有裸视频任务套文件夹（不断种）
-  tidy_orphans: true       # 自动整理下载目录里历史遗留、未被 qB 追踪的裸 mkv/mp4 等视频文件
+  tidy_orphans: true       # 自动整理下载目录里历史遗留、未被 qB 追踪的裸视频文件（支持 mkv/mp4/avi/mov/ts/m2ts/rmvb/wmv/flv/mpg/vob/webm/iso 等常见格式）
 
 # 下面这些项都可以直接发一句话给 Telegram 机器人由 DeepSeek 拆分保存，改完立即生效。
 paths:

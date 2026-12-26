@@ -319,3 +319,23 @@ def test_layout_ignores_torrents_and_orphan_files_outside_configured_download_di
     assert results == []
     assert (other_dir / "Tutorial.2025.mkv").is_file()
     assert (other_dir / "Orphan.Clip.mp4").is_file()
+
+
+def test_layout_wraps_non_mkv_mp4_bare_videos_and_companion_vtt(tmp_path):
+    media_dir = tmp_path / "media"
+    write_file(media_dir, "Classic.1999.rmvb", 60)
+    write_file(media_dir, "Orphan.Show.S01E02.ts", 40)
+    write_file(media_dir, "Orphan.Show.S01E02.vtt", 10)
+    write_file(media_dir, "Disc.2020.iso", 80)
+
+    qb = LayoutFakeQB(layout="Subfolder", save_path=str(media_dir), local_root=media_dir)
+    add_completed(qb, "rm1", "Classic.1999", "", media_dir, [("Classic.1999.rmvb", 60)])
+
+    config = AppConfig(paths=PathConfig(qb_prefix="", local_prefix=str(media_dir)))
+    _results, wrapped = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+
+    assert "rm1" in wrapped
+    assert (media_dir / "Classic.1999" / "Classic.1999.rmvb").is_file()
+    assert (media_dir / "Orphan Show S01" / "Orphan.Show.S01E02.ts").is_file()
+    assert (media_dir / "Orphan Show S01" / "Orphan.Show.S01E02.vtt").is_file()
+    assert (media_dir / "Disc.2020" / "Disc.2020.iso").is_file()

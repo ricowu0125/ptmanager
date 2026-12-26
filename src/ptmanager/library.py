@@ -17,7 +17,13 @@ from ptmanager.models import (
     RESEED_TAG,
     StepResult,
 )
-from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, is_bdmv, plan_layout
+from ptmanager.naming import (
+    DISC_FOLDER_DIRS,
+    SUBTITLE_SUFFIXES,
+    VIDEO_SUFFIXES,
+    is_disc_folder,
+    plan_layout,
+)
 from ptmanager.paths import in_download_dir, map_save_path, split_rel, split_tags
 from ptmanager.tmdb import Identity, TmdbError
 
@@ -199,7 +205,7 @@ class LibraryService:
         failed = False
         created_items: list[Path] = []
         created_videos: list[tuple[Path, Path]] = []
-        bdmv_disc = is_bdmv([rel for _, rel, _ in prepared.files])
+        disc_folder = is_disc_folder([rel for _, rel, _ in prepared.files])
         for item in layout:
             src_key = _file_inode(item.src)
             if inodes is not None and src_key is not None and src_key in inodes:
@@ -212,7 +218,7 @@ class LibraryService:
                 break
             if status in {"created", "would_create"}:
                 created_items.append(item.dest)
-                if not bdmv_disc and item.dest.suffix.lower() in VIDEO_SUFFIXES:
+                if not disc_folder and item.dest.suffix.lower() in VIDEO_SUFFIXES:
                     created_videos.append((item.src, item.dest))
             if status in {"created", "same"}:
                 record_inode(src_key)
@@ -281,7 +287,7 @@ class LibraryService:
         except Exception as exc:
             return f"读取文件列表失败：{exc}"
         raw_rels = [str(item.get("name") or "") for item in remote_files]
-        bdmv_disc = is_bdmv(raw_rels)
+        disc_folder = is_disc_folder(raw_rels)
         prepared: list[tuple[Path, str, int]] = []
         for item in remote_files:
             rel_text = str(item.get("name") or "")
@@ -292,21 +298,21 @@ class LibraryService:
             if _excluded(rel, self.config.hardlink.exclude):
                 continue
             suffix = Path(rel).suffix.lower()
-            in_bdmv = bdmv_disc and any(p.lower() in {"bdmv", "certificate"} for p in parts)
-            if not in_bdmv and suffix not in VIDEO_SUFFIXES and suffix not in SUBTITLE_SUFFIXES:
+            in_disc = disc_folder and any(p.lower() in DISC_FOLDER_DIRS for p in parts)
+            if not in_disc and suffix not in VIDEO_SUFFIXES and suffix not in SUBTITLE_SUFFIXES:
                 continue
             if float(item.get("progress") or 0) < 0.999:
-                if suffix in VIDEO_SUFFIXES or in_bdmv:
+                if suffix in VIDEO_SUFFIXES or in_disc:
                     return f"文件还没下完：{rel}"
                 continue
             src = Path(save_path, *parts)
             size = int(item.get("size") or 0)
             if not src.is_file():
-                if suffix in VIDEO_SUFFIXES or in_bdmv:
+                if suffix in VIDEO_SUFFIXES or in_disc:
                     return f"本地文件不存在：{src}"
                 continue
             if size and src.stat().st_size != size:
-                if suffix in VIDEO_SUFFIXES or in_bdmv:
+                if suffix in VIDEO_SUFFIXES or in_disc:
                     return f"本地文件大小不一致：{src}"
                 continue
             prepared.append((src, rel, size))

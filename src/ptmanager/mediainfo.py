@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import struct
 
-from ptmanager.naming import SUBTITLE_SUFFIXES, has_cjk
+from ptmanager.naming import SUBTITLE_SUFFIXES, TEXT_SUBTITLE_SUFFIXES, has_cjk
 
 _CHINESE_LANG_CODES = {"chi", "zho", "zh", "cmn", "yue", "chs", "cht"}
 _CHINESE_NAME_HINTS = re.compile(
@@ -41,12 +41,30 @@ class MediaProbe:
 
 
 def probe_media(path: Path) -> MediaProbe:
-    """纯 Python 读取 MKV/MP4 容器头，提取内封字幕轨与视频时长（毫秒级，不依赖 ffprobe）。"""
+    """纯 Python 读取常见视频容器头，提取内封字幕轨与视频时长（毫秒级，不依赖 ffprobe）。
+
+    原生支持：
+    - Matroska / WebM (.mkv / .webm / .mka / .mks)
+    - ISO BMFF / QuickTime (.mp4 / .m4v / .mov / .3gp / .3g2 / .f4v)
+    - MPEG-TS / Blu-ray M2TS (.ts / .m2ts / .mts / .tp / .trp)
+    - RIFF AVI / DivX (.avi / .divx)
+    - Windows Media ASF / WMV (.wmv / .asf)
+    - Flash Video (.flv)
+    其余容器（如 .rmvb/.mpg/.vob/.ogm 等）优雅降级为空探测，仍可正常走外挂字幕检测与在线匹配下载。
+    """
     suffix = path.suffix.lower()
-    if suffix in {".mkv", ".webm", ".mka"}:
+    if suffix in {".mkv", ".webm", ".mka", ".mks"}:
         return _probe_mkv(path)
-    if suffix in {".mp4", ".m4v", ".mov"}:
+    if suffix in {".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".f4v"}:
         return _probe_mp4(path)
+    if suffix in {".ts", ".m2ts", ".mts", ".tp", ".trp"}:
+        return _probe_mpegts(path)
+    if suffix in {".avi", ".divx"}:
+        return _probe_avi(path)
+    if suffix in {".wmv", ".asf"}:
+        return _probe_asf(path)
+    if suffix == ".flv":
+        return _probe_flv(path)
     return MediaProbe()
 
 
@@ -72,9 +90,13 @@ def find_external_chinese_subtitle(video_path: Path) -> Path | None:
             return entry
         if _NON_CHINESE_SUB_SUFFIX.search(extra):
             continue
-        # 无语言后缀的文本字幕（如 Movie.srt）：抽查前 8KB 是否包含中文
-        if entry.suffix.lower() in {".srt", ".ass", ".ssa"}:
+        # 无语言后缀的文本字幕（如 Movie.srt / Movie.vtt）：抽查前 12KB 是否包含中文；.mks 直接读容器轨
+        ext_lower = entry.suffix.lower()
+        if ext_lower in TEXT_SUBTITLE_SUFFIXES or ext_lower == ".smi":
             if _file_has_cjk(entry):
+                return entry
+        elif ext_lower == ".mks":
+            if _probe_mkv(entry).has_chinese_subtitle:
                 return entry
         elif extra == "":
             return entry
@@ -499,3 +521,364 @@ def _parse_mdhd_lang(body: bytes) -> str:
     c3 = (packed & 0x1F) + 0x60
     code = "".join(chr(c) for c in (c1, c2, c3))
     return code if code.isalpha() else ""
+
+
+# ---- MPEG-TS / M2TS / MTS / TP / TRP parser ----
+
+_TS_SCAN_BYTES = 2 * 1024 * 1024
+_TS_TAIL_BYTES = 2 * 1024 * 1024
+_TS_PCR_WRAP = 1 << 33
+
+
+def _probe_mpegts(path: Path) -> MediaProbe:
+    try:
+        file_size = path.stat().st_size
+        if file_size < 188 * 5:
+            return MediaProbe()
+        with path.open("rb") as fh:
+            head = fh.read(min(file_size, _TS_SCAN_BYTES))
+            detected = _detect_ts_layout(head)
+            if detected is None:
+                return MediaProbe()
+            stride, start_off = detected
+            tracks, pcr_pid, first_pcr = _parse_ts_head(head, stride, start_off)
+            duration: float | None = None
+            if first_pcr is not None and pcr_pid is not None:
+                tail_pos = max(0, file_size - _TS_TAIL_BYTES)
+                fh.seek(tail_pos)
+                tail = fh.read(file_size - tail_pos)
+                tail_layout = _detect_ts_layout(tail, preferred_stride=stride)
+                if tail_layout is not None:
+                    t_stride, t_start = tail_layout
+                    last_pcr = _find_last_pcr(tail, t_stride, t_start, pcr_pid)
+                    if last_pcr is not None:
+                        delta = (last_pcr - first_pcr) % _TS_PCR_WRAP
+                        secs = delta / 90_000.0
+                        if 1.0 <= secs <= 43_200.0:
+                            duration = secs
+            return MediaProbe(duration_seconds=duration, subtitle_tracks=tracks)
+    except OSError:
+        return MediaProbe()
+
+
+def _detect_ts_layout(buf: bytes, *, preferred_stride: int | None = None) -> tuple[int, int] | None:
+    """自动识别 188 字节标准 TS 或 192 字节蓝光 M2TS 封包步长与首个 0x47 同步偏移。"""
+    strides = (preferred_stride,) if preferred_stride in (188, 192) else (188, 192)
+    search_end = min(len(buf), 4096)
+    for stride in strides:
+        needed = stride * 5
+        if len(buf) < needed:
+            continue
+        pos = 0
+        while pos < search_end:
+            idx = buf.find(0x47, pos, search_end)
+            if idx < 0:
+                break
+            if idx + stride * 4 < len(buf) and all(buf[idx + stride * k] == 0x47 for k in range(1, 5)):
+                return stride, idx
+            pos = idx + 1
+    return None
+
+
+def _parse_ts_head(buf: bytes, stride: int, start_off: int) -> tuple[tuple[SubtitleTrack, ...], int | None, int | None]:
+    pmt_pids: set[int] = set()
+    pmt_buffers: dict[int, bytearray] = {}
+    pmt_expected: dict[int, int] = {}
+    parsed_pmts: set[int] = set()
+    tracks: list[SubtitleTrack] = []
+    seen_es_pids: set[int] = set()
+    pcr_pid_hint: int | None = None
+    first_pcr_by_pid: dict[int, int] = {}
+
+    total = len(buf)
+    pos = start_off
+    while pos + 188 <= total:
+        if buf[pos] != 0x47:
+            nxt = buf.find(0x47, pos + 1, min(total, pos + stride * 2))
+            if nxt < 0:
+                break
+            pos = nxt
+            continue
+        pkt = buf[pos : pos + 188]
+        pos += stride
+
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        pusi = bool(pkt[1] & 0x40)
+        afc = (pkt[3] >> 4) & 0x03
+
+        if afc in (2, 3) and pid not in first_pcr_by_pid:
+            pcr = _extract_ts_pcr(pkt)
+            if pcr is not None:
+                first_pcr_by_pid[pid] = pcr
+
+        if afc not in (1, 3):
+            continue
+        payload_off = 4
+        if afc == 3:
+            af_len = pkt[4]
+            payload_off = 5 + af_len
+            if payload_off >= 188:
+                continue
+
+        if pid == 0x0000 and pusi:
+            ptr = pkt[payload_off]
+            sec_off = payload_off + 1 + ptr
+            if sec_off + 8 <= 188 and pkt[sec_off] == 0x00:
+                sec_len = ((pkt[sec_off + 1] & 0x0F) << 8) | pkt[sec_off + 2]
+                sec_end = min(188, sec_off + 3 + sec_len - 4)
+                cur = sec_off + 8
+                while cur + 4 <= sec_end:
+                    prog_num = (pkt[cur] << 8) | pkt[cur + 1]
+                    prog_pid = ((pkt[cur + 2] & 0x1F) << 8) | pkt[cur + 3]
+                    if prog_num != 0 and prog_pid not in parsed_pmts:
+                        pmt_pids.add(prog_pid)
+                    cur += 4
+        elif pid in pmt_pids and pid not in parsed_pmts:
+            if pusi:
+                ptr = pkt[payload_off]
+                sec_off = payload_off + 1 + ptr
+                if sec_off + 3 <= 188 and pkt[sec_off] == 0x02:
+                    sec_len = ((pkt[sec_off + 1] & 0x0F) << 8) | pkt[sec_off + 2]
+                    pmt_expected[pid] = 3 + sec_len
+                    pmt_buffers[pid] = bytearray(pkt[sec_off:188])
+            elif pid in pmt_buffers:
+                pmt_buffers[pid].extend(pkt[payload_off:188])
+
+            if pid in pmt_buffers and len(pmt_buffers[pid]) >= pmt_expected[pid]:
+                sec = bytes(pmt_buffers[pid][: pmt_expected[pid]])
+                parsed_pmts.add(pid)
+                pmt_pcr_pid, pmt_tracks = _parse_ts_pmt(sec, seen_es_pids)
+                if pcr_pid_hint is None and pmt_pcr_pid is not None:
+                    pcr_pid_hint = pmt_pcr_pid
+                tracks.extend(pmt_tracks)
+                if parsed_pmts >= pmt_pids and first_pcr_by_pid:
+                    if pcr_pid_hint is None or pcr_pid_hint in first_pcr_by_pid:
+                        break
+
+    chosen_pid: int | None = None
+    first_pcr: int | None = None
+    if pcr_pid_hint is not None and pcr_pid_hint in first_pcr_by_pid:
+        chosen_pid = pcr_pid_hint
+        first_pcr = first_pcr_by_pid[pcr_pid_hint]
+    elif first_pcr_by_pid:
+        chosen_pid, first_pcr = next(iter(first_pcr_by_pid.items()))
+    return tuple(tracks), chosen_pid, first_pcr
+
+
+def _parse_ts_pmt(sec: bytes, seen_es_pids: set[int]) -> tuple[int | None, list[SubtitleTrack]]:
+    if len(sec) < 16 or sec[0] != 0x02:
+        return None, []
+    pcr_pid = ((sec[8] & 0x1F) << 8) | sec[9]
+    if pcr_pid == 0x1FFF:
+        pcr_pid = None
+    prog_info_len = ((sec[10] & 0x0F) << 8) | sec[11]
+    pos = 12 + prog_info_len
+    end = len(sec) - 4  # CRC32
+    found: list[SubtitleTrack] = []
+    while pos + 5 <= end:
+        stream_type = sec[pos]
+        es_pid = ((sec[pos + 1] & 0x1F) << 8) | sec[pos + 2]
+        es_info_len = ((sec[pos + 3] & 0x0F) << 8) | sec[pos + 4]
+        desc_start = pos + 5
+        desc_end = min(end, desc_start + es_info_len)
+        pos = desc_end
+
+        if es_pid in seen_es_pids:
+            continue
+        descs = sec[desc_start:desc_end]
+        lang, is_dvb_sub = _parse_ts_descriptors(descs)
+        if stream_type == 0x90:  # HDMV PGS Blu-ray subtitle
+            seen_es_pids.add(es_pid)
+            found.append(SubtitleTrack(language=lang, codec="hdmv_pgs"))
+        elif stream_type == 0x92:  # HDMV text subtitle
+            seen_es_pids.add(es_pid)
+            found.append(SubtitleTrack(language=lang, codec="hdmv_text"))
+        elif stream_type == 0x06 and is_dvb_sub:  # DVB subtitle
+            seen_es_pids.add(es_pid)
+            found.append(SubtitleTrack(language=lang, codec="dvb_subtitle"))
+    return pcr_pid, found
+
+
+def _parse_ts_descriptors(buf: bytes) -> tuple[str, bool]:
+    pos = 0
+    total = len(buf)
+    lang = ""
+    is_dvb_sub = False
+    while pos + 2 <= total:
+        tag = buf[pos]
+        length = buf[pos + 1]
+        body_start = pos + 2
+        body_end = body_start + length
+        if body_end > total:
+            break
+        body = buf[body_start:body_end]
+        if tag == 0x59 and len(body) >= 3:  # DVB subtitling descriptor
+            is_dvb_sub = True
+            code = body[:3].decode("ascii", errors="ignore").strip("\x00 ")
+            if code.isalpha():
+                lang = code
+        elif tag == 0x0A and len(body) >= 3 and not lang:  # ISO 639 language descriptor
+            code = body[:3].decode("ascii", errors="ignore").strip("\x00 ")
+            if code.isalpha():
+                lang = code
+        pos = body_end
+    return lang, is_dvb_sub
+
+
+def _extract_ts_pcr(pkt: bytes) -> int | None:
+    af_len = pkt[4]
+    if af_len < 7 or 5 + af_len > 188:
+        return None
+    if not (pkt[5] & 0x10):
+        return None
+    return (
+        (pkt[6] << 25)
+        | (pkt[7] << 17)
+        | (pkt[8] << 9)
+        | (pkt[9] << 1)
+        | (pkt[10] >> 7)
+    )
+
+
+def _find_last_pcr(buf: bytes, stride: int, start_off: int, target_pid: int) -> int | None:
+    last_pcr: int | None = None
+    total = len(buf)
+    pos = start_off
+    while pos + 188 <= total:
+        if buf[pos] != 0x47:
+            nxt = buf.find(0x47, pos + 1, min(total, pos + stride * 2))
+            if nxt < 0:
+                break
+            pos = nxt
+            continue
+        pkt = buf[pos : pos + 188]
+        pos += stride
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        if pid != target_pid:
+            continue
+        afc = (pkt[3] >> 4) & 0x03
+        if afc in (2, 3):
+            pcr = _extract_ts_pcr(pkt)
+            if pcr is not None:
+                last_pcr = pcr
+    return last_pcr
+
+
+# ---- RIFF / AVI / DivX parser ----
+
+
+def _probe_avi(path: Path) -> MediaProbe:
+    try:
+        with path.open("rb") as fh:
+            buf = fh.read(512 * 1024)
+        if len(buf) < 24 or buf[:4] != b"RIFF" or buf[8:12] != b"AVI ":
+            return MediaProbe()
+        duration: float | None = None
+        tracks: list[SubtitleTrack] = []
+        for fourcc, body in _iter_riff_chunks(buf, 12, len(buf)):
+            if fourcc != b"LIST" or len(body) < 4:
+                continue
+            list_type = body[:4]
+            if list_type != b"hdrl":
+                continue
+            for sub_cc, sub_body in _iter_riff_chunks(body, 4, len(body)):
+                if sub_cc == b"avih" and len(sub_body) >= 20:
+                    usec_per_frame, _, _, _, total_frames = struct.unpack("<5I", sub_body[:20])
+                    if usec_per_frame > 0 and total_frames > 0:
+                        duration = (usec_per_frame * total_frames) / 1_000_000.0
+                elif sub_cc == b"LIST" and len(sub_body) >= 4 and sub_body[:4] == b"strl":
+                    track = _parse_avi_strl(sub_body[4:])
+                    if track is not None:
+                        tracks.append(track)
+            break
+        return MediaProbe(duration_seconds=duration, subtitle_tracks=tuple(tracks))
+    except OSError:
+        return MediaProbe()
+
+
+def _iter_riff_chunks(buf: bytes, start: int, end: int) -> list[tuple[bytes, bytes]]:
+    chunks: list[tuple[bytes, bytes]] = []
+    pos = start
+    while pos + 8 <= end:
+        fourcc = buf[pos : pos + 4]
+        size = struct.unpack("<I", buf[pos + 4 : pos + 8])[0]
+        data_start = pos + 8
+        data_end = min(end, data_start + size)
+        chunks.append((fourcc, buf[data_start:data_end]))
+        pos = data_start + size + (size & 1)
+    return chunks
+
+
+def _parse_avi_strl(buf: bytes) -> SubtitleTrack | None:
+    fcc_type = b""
+    fcc_handler = b""
+    name = ""
+    for fourcc, body in _iter_riff_chunks(buf, 0, len(buf)):
+        if fourcc == b"strh" and len(body) >= 8:
+            fcc_type = body[:4]
+            fcc_handler = body[4:8]
+        elif fourcc == b"strn" and body:
+            raw = body.rstrip(b"\x00")
+            for enc in ("utf-8", "gb18030"):
+                try:
+                    name = raw.decode(enc).strip()
+                    break
+                except UnicodeDecodeError:
+                    continue
+    if fcc_type in {b"txts", b"subs"} or fcc_handler.lower() in {b"dxsa", b"dxsb", b"xsub"}:
+        codec = fcc_handler.decode("ascii", errors="ignore").strip("\x00 ") or fcc_type.decode("ascii", errors="ignore")
+        return SubtitleTrack(language="", name=name, codec=codec)
+    return None
+
+
+# ---- ASF / WMV parser ----
+
+_ASF_HEADER_GUID = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+_ASF_FILE_PROPS_GUID = b"\xa1\xdc\xab\x8c\x47\xa9\xcf\x11\x8e\xe4\x00\xc0\x0c\x20\x53\x65"
+
+
+def _probe_asf(path: Path) -> MediaProbe:
+    try:
+        with path.open("rb") as fh:
+            buf = fh.read(256 * 1024)
+        if len(buf) < 30 or buf[:16] != _ASF_HEADER_GUID:
+            return MediaProbe()
+        header_size = struct.unpack("<Q", buf[16:24])[0]
+        limit = min(len(buf), int(header_size))
+        pos = 30
+        while pos + 24 <= limit:
+            guid = buf[pos : pos + 16]
+            obj_size = struct.unpack("<Q", buf[pos + 16 : pos + 24])[0]
+            if obj_size < 24 or pos + obj_size > limit:
+                break
+            if guid == _ASF_FILE_PROPS_GUID and obj_size >= 88:
+                play_dur = struct.unpack("<Q", buf[pos + 64 : pos + 72])[0]
+                preroll_ms = struct.unpack("<Q", buf[pos + 80 : pos + 88])[0]
+                secs = play_dur / 10_000_000.0 - preroll_ms / 1000.0
+                if secs > 0:
+                    return MediaProbe(duration_seconds=secs)
+                break
+            pos += int(obj_size)
+        return MediaProbe()
+    except OSError:
+        return MediaProbe()
+
+
+# ---- FLV parser ----
+
+
+def _probe_flv(path: Path) -> MediaProbe:
+    try:
+        with path.open("rb") as fh:
+            buf = fh.read(64 * 1024)
+        if len(buf) < 24 or buf[:3] != b"FLV":
+            return MediaProbe()
+        marker = b"\x00\x08duration\x00"
+        idx = buf.find(marker)
+        if idx >= 0 and idx + len(marker) + 8 <= len(buf):
+            secs = struct.unpack(">d", buf[idx + len(marker) : idx + len(marker) + 8])[0]
+            if 0 < secs <= 86_400:
+                return MediaProbe(duration_seconds=secs)
+        return MediaProbe()
+    except OSError:
+        return MediaProbe()

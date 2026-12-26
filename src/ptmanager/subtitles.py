@@ -14,11 +14,19 @@ import httpx
 from ptmanager.config import AppConfig
 from ptmanager.mediainfo import MediaProbe, find_external_chinese_subtitle, probe_media
 from ptmanager.models import StepResult
-from ptmanager.naming import VIDEO_SUFFIXES, has_cjk, parse_episode, parse_release
+from ptmanager.naming import (
+    DISC_IMAGE_SUFFIXES,
+    TEXT_SUBTITLE_SUFFIXES,
+    VIDEO_SUFFIXES,
+    has_cjk,
+    is_in_disc_folder,
+    parse_episode,
+    parse_release,
+)
 
 log = logging.getLogger("ptmanager.subtitles")
 
-_TEXT_SUB_EXTS = {".srt", ".ass", ".ssa"}
+_TEXT_SUB_EXTS = TEXT_SUBTITLE_SUFFIXES
 _MIN_SUB_BYTES = 256
 _MAX_SUB_BYTES = 10 * 1024 * 1024
 _ASSRT_HOSTS = ("https://api.assrt.net", "https://api.makedie.me")
@@ -79,7 +87,7 @@ class SubtitleService:
             return SubtitleOutcome("skipped_embedded", detail="字幕功能已关闭")
         if not video_path.is_file():
             return SubtitleOutcome("error", detail="视频文件不存在")
-        if video_path.suffix.lower() in {".iso", ".m2ts"}:
+        if video_path.suffix.lower() in DISC_IMAGE_SUFFIXES or is_in_disc_folder(video_path):
             return SubtitleOutcome("skipped_embedded", detail="原盘格式不下载外挂字幕")
 
         existing = find_external_chinese_subtitle(video_path)
@@ -633,9 +641,10 @@ def _scan_library_videos(root: Path, *, query_filter: str = "") -> list[Path]:
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if path.suffix.lower() not in VIDEO_SUFFIXES or path.suffix.lower() in {".iso", ".m2ts"}:
+        suffix = path.suffix.lower()
+        if suffix not in VIDEO_SUFFIXES or suffix in DISC_IMAGE_SUFFIXES:
             continue
-        if any(part.lower() in {"bdmv", "certificate"} for part in path.parts):
+        if is_in_disc_folder(path):
             continue
         if needle and needle not in str(path.relative_to(root)).lower():
             continue
@@ -801,6 +810,8 @@ def _guess_sub_ext(data: bytes) -> str:
     head = data[:512].decode("utf-8", errors="ignore")
     if "[Script Info]" in head or "[Events]" in head:
         return ".ass"
+    if head.lstrip("\ufeff \r\n").upper().startswith("WEBVTT"):
+        return ".vtt"
     if "-->" in head:
         return ".srt"
     return ""
@@ -825,7 +836,7 @@ def _decode_subtitle_bytes(data: bytes) -> str:
 
 
 def _is_valid_chinese_subtitle(text: str, ext: str) -> bool:
-    if ext == ".srt":
+    if ext in {".srt", ".vtt"}:
         if "-->" not in text:
             return False
     elif ext in {".ass", ".ssa"}:

@@ -4,20 +4,49 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-VIDEO_SUFFIXES = {
-    ".mkv",
-    ".mp4",
-    ".avi",
-    ".m4v",
-    ".mov",
-    ".ts",
-    ".m2ts",
-    ".wmv",
-    ".flv",
-    ".webm",
-    ".iso",
-}
-SUBTITLE_SUFFIXES = {".srt", ".ass", ".ssa", ".sub", ".sup", ".idx"}
+VIDEO_SUFFIXES = frozenset(
+    {
+        # Matroska / WebM
+        ".mkv",
+        ".webm",
+        # ISO BMFF / QuickTime / Flash HD
+        ".mp4",
+        ".m4v",
+        ".mov",
+        ".3gp",
+        ".3g2",
+        ".f4v",
+        # MPEG Transport / Program Streams (HDTV / Blu-ray / DVD)
+        ".ts",
+        ".m2ts",
+        ".mts",
+        ".tp",
+        ".trp",
+        ".mpg",
+        ".mpeg",
+        ".mpe",
+        ".m2v",
+        ".mpv",
+        ".vob",
+        # RIFF / AVI / DivX
+        ".avi",
+        ".divx",
+        # Windows Media / RealMedia / Flash / Ogg
+        ".wmv",
+        ".asf",
+        ".rmvb",
+        ".rm",
+        ".flv",
+        ".ogv",
+        ".ogm",
+        # Disc Images
+        ".iso",
+    }
+)
+DISC_IMAGE_SUFFIXES = frozenset({".iso"})
+SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx", ".mks", ".smi"})
+TEXT_SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".vtt"})
+DISC_FOLDER_DIRS = frozenset({"bdmv", "certificate", "video_ts", "audio_ts"})
 
 _JUNK = re.compile(
     r"(?i)\b(?:2160p|1080p|720p|480p|576p|4k|8k|uhd|hdr10?\+?|dolby|atmos|truehd|"
@@ -36,6 +65,7 @@ _EN_SEASON = re.compile(r"(?i)Season\s*(\d{1,2})")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
 _INVALID = re.compile(r'[<>:"/\\|?*\x00]')
 _BDMV_DIRS = {"bdmv", "certificate"}
+_DVD_DIRS = {"video_ts", "audio_ts"}
 
 
 @dataclass(frozen=True)
@@ -150,6 +180,19 @@ def is_bdmv(rels: list[str]) -> bool:
     return any("bdmv" in {part.lower() for part in Path(rel).parts} for rel in rels)
 
 
+def is_dvd(rels: list[str]) -> bool:
+    return any("video_ts" in {part.lower() for part in Path(rel).parts} for rel in rels)
+
+
+def is_disc_folder(rels: list[str]) -> bool:
+    """判断任务是否为蓝光 BDMV 或 DVD VIDEO_TS 原盘目录结构。"""
+    return is_bdmv(rels) or is_dvd(rels)
+
+
+def is_in_disc_folder(path: Path | str) -> bool:
+    return any(part.lower() in DISC_FOLDER_DIRS for part in Path(path).parts)
+
+
 def plan_layout(
     root: Path,
     *,
@@ -161,8 +204,11 @@ def plan_layout(
     """files 是 (本地路径, 原始相对路径)。返回链接计划，或一条失败原因。"""
     show = sanitize_name(title)
     folder = root / folder_name(show, year)
-    if is_bdmv([rel for _, rel in files]):
-        return _plan_bdmv(folder, files)
+    rels = [rel for _, rel in files]
+    if is_bdmv(rels):
+        return _plan_disc(folder, files, _BDMV_DIRS, "原盘目录缺少 BDMV 文件")
+    if is_dvd(rels):
+        return _plan_disc(folder, files, _DVD_DIRS, "原盘目录缺少 VIDEO_TS 文件")
     videos = [(src, rel) for src, rel in files if Path(rel).suffix.lower() in VIDEO_SUFFIXES]
     if not videos:
         return "没有可硬链接的视频文件"
@@ -171,18 +217,23 @@ def plan_layout(
     return _plan_movie(folder, videos, files)
 
 
-def _plan_bdmv(folder: Path, files: list[tuple[Path, str]]) -> list[PlannedLink] | str:
+def _plan_disc(
+    folder: Path,
+    files: list[tuple[Path, str]],
+    anchor_dirs: set[str],
+    empty_error: str,
+) -> list[PlannedLink] | str:
     links: list[PlannedLink] = []
     for src, rel in files:
         parts = Path(rel).parts
         lowered = [part.lower() for part in parts]
-        anchor = next((idx for idx, part in enumerate(lowered) if part in _BDMV_DIRS), None)
+        anchor = next((idx for idx, part in enumerate(lowered) if part in anchor_dirs), None)
         if anchor is None:
             continue
         subparts = parts[anchor:]
         links.append(PlannedLink(src, folder.joinpath(*subparts)))
     if not links:
-        return "原盘目录缺少 BDMV 文件"
+        return empty_error
     return links
 
 

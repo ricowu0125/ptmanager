@@ -80,3 +80,42 @@ def test_bilingual_and_season_only_queries_and_bdmv_layout():
     assert not isinstance(bdmv, str)
     assert bdmv[0].dest == root / "爆裂鼓手 (2014)" / "BDMV" / "index.bdmv"
     assert bdmv[1].dest == root / "爆裂鼓手 (2014)" / "BDMV" / "STREAM" / "00001.m2ts"
+
+
+def test_extended_video_subtitle_formats_and_dvd_video_ts_layout():
+    from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, is_disc_folder
+
+    for ext in (".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".tp", ".trp", ".mpg", ".mpeg", ".vob", ".rmvb", ".rm", ".wmv", ".asf", ".flv", ".f4v", ".webm", ".3gp", ".ogv", ".ogm", ".divx", ".iso"):
+        assert ext in VIDEO_SUFFIXES
+    for ext in (".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx", ".mks", ".smi"):
+        assert ext in SUBTITLE_SUFFIXES
+
+    title, year = parse_release("Infernal.Affairs.S01E01.HDTV.rmvb")
+    assert title == "Infernal Affairs" and year is None
+    title2, year2 = parse_release("Old.Classic.1999.DVD.vob")
+    assert title2 == "Old Classic" and year2 == 1999
+
+    root = Path("/library")
+    rmvb_plan = plan_layout(
+        root,
+        kind="movie",
+        title="无间道",
+        year=2002,
+        files=[
+            (Path("/down/IA.rmvb"), "Infernal.Affairs.2002.rmvb"),
+            (Path("/down/IA.vtt"), "Infernal.Affairs.2002.vtt"),
+        ],
+    )
+    assert not isinstance(rmvb_plan, str)
+    assert rmvb_plan[0].dest == root / "无间道 (2002)" / "无间道 (2002).rmvb"
+    assert rmvb_plan[1].dest == root / "无间道 (2002)" / "无间道 (2002).vtt"
+
+    dvd_files = [
+        (Path("/down/Disc/VIDEO_TS/VIDEO_TS.IFO"), "Disc/VIDEO_TS/VIDEO_TS.IFO"),
+        (Path("/down/Disc/VIDEO_TS/VTS_01_1.VOB"), "Disc/VIDEO_TS/VTS_01_1.VOB"),
+    ]
+    assert is_disc_folder([rel for _, rel in dvd_files]) is True
+    dvd_plan = plan_layout(root, kind="movie", title="霸王别姬", year=1993, files=dvd_files)
+    assert not isinstance(dvd_plan, str)
+    assert dvd_plan[0].dest == root / "霸王别姬 (1993)" / "VIDEO_TS" / "VIDEO_TS.IFO"
+    assert dvd_plan[1].dest == root / "霸王别姬 (1993)" / "VIDEO_TS" / "VTS_01_1.VOB"
