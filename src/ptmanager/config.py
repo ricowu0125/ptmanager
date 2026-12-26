@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -13,6 +14,20 @@ def clean_cookie(value: object) -> str:
         return ""
     text = str(value).replace("\n", "").replace("\r", "").strip()
     return re.sub(r"(?i)^cookie\s*:\s*", "", text).strip()
+
+
+def normalize_site_url(value: str) -> str:
+    text = value.strip()
+    if not re.match(r"https?://", text):
+        raise ValueError("站点 url 需要以 http:// 或 https:// 开头")
+    parsed = urlparse(text)
+    if not parsed.netloc:
+        raise ValueError("站点 url 缺少域名")
+    path = parsed.path or ""
+    if re.search(r"/[^/]+\.(?:php|html?|aspx?)$", path, re.IGNORECASE):
+        path = path.rsplit("/", 1)[0]
+    path = path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
 class QbConfig(BaseModel):
@@ -311,9 +326,7 @@ class SiteConfig(BaseModel):
     @field_validator("url")
     @classmethod
     def site_url(cls, value: str) -> str:
-        if not re.match(r"https?://", value):
-            raise ValueError("站点 url 需要以 http:// 或 https:// 开头")
-        return value.rstrip("/")
+        return normalize_site_url(value)
 
     @field_validator("cookie", mode="before")
     @classmethod

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ import httpx
 import yaml
 from apscheduler.triggers.cron import CronTrigger
 
-from ptmanager.config import AppConfig, UpdateConfig, clean_cookie
+from ptmanager.config import AppConfig, UpdateConfig, clean_cookie, normalize_site_url
 from ptmanager.store import ConfigStore, describe_config
 
 log = logging.getLogger("ptmanager.llm")
@@ -22,17 +23,31 @@ class LlmError(RuntimeError):
     pass
 
 
-_SYSTEM = """你是 PT 管理工具的配置拆分助手。用户会发来一句话或一大段混合配置（可能包含多个 PT 站点和各自的超长 Cookie、qBittorrent 地址/账号/密码、下载位置、qB 路径前缀、硬链接位置、辅种镜像目录、TMDB Key、代理、签到时间等）。
-请你把用户提供的所有配置完整拆分并整理成一个 json 对象，且只返回 json 对象，不要使用 Markdown。
+_SYSTEM = """你是 PT 管理机器人的智能理解与配置助手。用户发送的不是斜杠命令，请先判断用户的真实意图（可能是在配置站点/Cookie/qB/路径，也可能是在让你执行签到、查看状态、硬链接、整理裸视频、辅种、查看配置、更新代码、查看日志，或者纯粹咨询问题），并只返回一个 json 对象，不要使用 Markdown。
 规则：
 1. 绝对不要编造没有出现的 Cookie、密码、Key 或 Token；也不要截断、改写用户给的 Cookie，只需去掉开头可能附带的 "Cookie:" 标签。
-2. reply 里写一句简短中文反馈；信息确实缺少关键项（例如新增站点但没给网址）时在 reply 里追问，并且不要在 reply 中重复任何 Cookie、密码、Key 或 Token。
+2. reply 里写一句简短中文反馈，不要在 reply 中重复任何 Cookie、密码、Key 或 Token。
 3. 没提到的字符串字段用空字符串 ""；没提到的布尔开关不要写或用 null。
 4. 不能修改 Telegram 机器人 token。
-5. 如果用户一次性给了多个站点（无论按行、按段落、表格、YAML 还是口语描述），全部拆进 sites 数组。
-6. sites 每项的 id 只能用小写英文字母、数字、下划线或连字符（如 mteam、hdsky）；若无法确定 id 但有 url，就把 id 留空字符串，程序会自动按域名生成。若只是更新已有站点的 Cookie/开关，可填对应的 id 或与当前配置一致的站点 name。
+5. 如果用户一次性给了多个站点（无论按行、按段落、表格、YAML 还是网址+Cookie），全部拆进 sites 数组；站点网址若带 /index.php、/torrents.php 等页面路径，请保留站点根地址（例如 https://audiences.me）。
+6. sites 每项的 id 只能用小写英文字母、数字、下划线或连字符（如 audiences、mteam、hdsky）；若无法确定 id 但有 url，就把 id 留空字符串，程序会自动按域名生成。若只是更新已有站点的 Cookie/开关，可填对应的 id 或与当前配置一致的站点 name。
 
 json 字段：
+- intent：用户意图，必须是以下之一：
+  - "config"：用户在提供或修改配置（站点、Cookie、qB、路径、Key、代理、开关等）
+  - "status"：查看当前运行状态 / qB / 签到与辅种状态
+  - "checkin"：立即执行站点签到（若指定某站，把站点 id 或名称放进 action_site）
+  - "link_preview"：预览硬链接；"link_go"：执行硬链接并辅种
+  - "tidy_preview"：预览下载目录裸视频整理；"tidy_go"：执行裸视频整理
+  - "reseed_preview"：预览辅种；"reseed_go"：执行辅种
+  - "config_show"：查看当前配置；"sites_show"：查看站点和 Cookie 状态
+  - "update"：检查并热更新代码
+  - "logs"：查看最近调试日志（可选 action_lines 整数行数）
+  - "help"：查看帮助 / 命令列表
+  - "chat"：普通咨询、问答或信息不足需要追问
+  （注：如果用户既给了配置又要求执行动作，如“加上站点 cookie 并马上签到”，请同时填写配置字段和对应 intent）
+- action_site：intent 为 checkin 时可选的目标站点 id/名称
+- action_lines：intent 为 logs 时可选的行数（整数）
 - reply：给用户的一句中文
 - qb_url、qb_username、qb_password：qBittorrent 地址、用户名、密码（若用户说明免登录/不用账号密码，设 qb_no_auth 为 true）
 - download_path：本机/容器里的下载目录（如 /volume1/downloads）
@@ -48,7 +63,7 @@ json 字段：
 - reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans、qb_no_auth：可选布尔开关
 - sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、search（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。
 
-示例：{"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
+示例：{"intent":"config","action_site":"","action_lines":0,"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
 当前配置如下（所有密钥仅标明是否已填写）：
 """
 
@@ -161,11 +176,12 @@ def configure(
     *,
     client: LlmClient | None = None,
     transport: httpx.BaseTransport | None = None,
+    dispatch: Callable[[str, dict], str | None] | None = None,
 ) -> str:
-    """让模型解析一段配置，校验通过后写入。失败时不改文件。"""
+    """让模型理解用户输入的意图（配置拆分或触发对应操作），校验通过后执行。失败时不改文件。"""
     data, error = _ask(store, text, client=client, transport=transport)
     if error or data is None:
-        return error or "没有识别出要改的配置。"
+        return error or "没有识别出你的意图。"
     secrets = _known_secrets(store.get(), data)
     note = "机器人 Token 不能在对话里修改。" if _token_mentioned(data) else ""
     reply = redact(_text(data.get("reply")), secrets)
@@ -173,17 +189,24 @@ def configure(
         changed = apply_config_patch(store, data)
     except (OSError, yaml.YAMLError, ValueError) as exc:
         return "没有写入：" + redact(str(exc), secrets)
+
     parts = [part for part in (reply, note) if part]
-    if changed is None:
-        if parts:
-            return "\n".join(parts)
-        return "没有识别出要改的配置。可以直接把 qB 地址、下载位置、硬链接位置和各站点 Cookie 整段发给我。"
-    if not changed:
-        if parts:
-            return "\n".join(parts)
-        return "这些配置已经是这样了。"
-    parts.append("已保存：\n" + "\n".join(redact(line, secrets) for line in changed))
-    return "\n".join(parts)
+    if changed is not None:
+        if changed:
+            parts.append("已保存：\n" + "\n".join(redact(line, secrets) for line in changed))
+        elif not parts:
+            parts.append("这些配置已经是这样了。")
+
+    intent = _text(data.get("intent")).lower()
+    if dispatch is not None and intent and intent not in {"config", "chat"}:
+        log.info("大模型识别到操作意图 intent=%s", intent)
+        action_out = dispatch(intent, data)
+        if action_out:
+            parts.append(redact(action_out, secrets))
+
+    if parts:
+        return "\n".join(parts)
+    return "没有识别出要改的配置或操作。你可以直接说想做什么（如签到、查状态、看日志、整理裸视频），或发送站点地址和 Cookie。"
 
 
 def apply_config_patch(store: ConfigStore, patch: dict) -> list[str] | None:
@@ -337,6 +360,8 @@ def _normalize_sites(value: object) -> list[dict]:
         if not isinstance(item, dict):
             raise ValueError("站点需要是对象")
         url = _with_scheme(_text(item.get("url")), "https://")
+        if url:
+            url = normalize_site_url(url)
         site_id = _text(item.get("id"))
         if site_id and not re.fullmatch(r"[A-Za-z0-9_-]+", site_id):
             raise ValueError("站点 id 只允许字母、数字、下划线和连字符")

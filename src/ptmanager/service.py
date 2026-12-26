@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from ptmanager.botcmd import CommandActions, execute
+from ptmanager.botcmd import HELP, CommandActions, execute
 from ptmanager.checkin import CheckinService
 from ptmanager.config import AppConfig
 from ptmanager.db import Database
@@ -27,7 +27,7 @@ from ptmanager.qbittorrent import QbError, open_qb
 from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
 from ptmanager.sites.nexusphp import is_placeholder
-from ptmanager.store import ConfigStore, describe_config
+from ptmanager.store import ConfigStore, describe_config, describe_sites
 from ptmanager.telegram import TelegramBot
 from ptmanager.timeutil import today_text
 from ptmanager.tmdb import TmdbClient
@@ -209,8 +209,42 @@ def run_service(config_path: Path) -> None:
             _arm_restart(store, db, notifier, restart_requested, result)
         return result.message
 
+    def dispatch_intent(intent: str, data: dict) -> str | None:
+        if intent == "status":
+            return status_text()
+        if intent == "checkin":
+            raw_site = str(data.get("action_site") or "").strip()
+            site_id = _resolve_site_id(store.get(), raw_site) if raw_site else None
+            return _text(checkin(site_id))
+        if intent == "link_preview":
+            return _text(library(retry_errors=True, dry_run=True))
+        if intent == "link_go":
+            return _text(library(retry_errors=True, dry_run=False))
+        if intent == "tidy_preview":
+            return _text(tidy(dry_run=True))
+        if intent == "tidy_go":
+            return _text(tidy(dry_run=False))
+        if intent == "reseed_preview":
+            return _text(reseed(dry_run=True))
+        if intent == "reseed_go":
+            return _text(reseed(dry_run=False))
+        if intent == "config_show":
+            return describe_config(store.get())
+        if intent == "sites_show":
+            return describe_sites(store.get())
+        if intent == "update":
+            return manual_update()
+        if intent == "logs":
+            raw_lines = data.get("action_lines")
+            count = int(raw_lines) if isinstance(raw_lines, int) and raw_lines > 0 else 40
+            return tail_log(log_path, count) if log_path else "日志文件未初始化"
+        if intent == "help":
+            return HELP
+        return None
+
     def configure_text(text: str) -> str:
-        return configure(store, text)
+        notifier.send("收到，正在交由 DeepSeek 识别意图并处理...")
+        return configure(store, text, dispatch=dispatch_intent)
 
     actions = CommandActions(
         status=status_text,
@@ -474,6 +508,14 @@ def _search_on(config: AppConfig) -> bool:
     if config.reseed.watch_dir:
         return True
     return any(site.search.enabled and site.type == "nexusphp" and not is_placeholder(site.url) for site in config.sites)
+
+
+def _resolve_site_id(config: AppConfig, target: str) -> str:
+    lowered = target.strip().lower()
+    for site in config.sites:
+        if site.id.lower() == lowered or site.name.strip().lower() == lowered:
+            return site.id
+    return target.strip()
 
 
 def _text(results: list[StepResult]) -> str:

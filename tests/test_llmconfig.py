@@ -307,3 +307,38 @@ def test_long_multi_site_config_strips_cookie_prefix_updates_by_name_and_prunes_
     assert store.get().sites[0].cookie == new_cookie
     assert new_cookie not in update_reply
     assert "Cookie 已填写" in update_reply
+
+
+def test_llm_intent_dispatch_and_site_url_normalization(tmp_path):
+    store = _store(tmp_path)
+    dispatched = []
+
+    def fake_dispatch(intent, data):
+        dispatched.append((intent, data.get("action_site")))
+        return "观众：签到成功"
+
+    cookie = "c_secure_uid=123; c_secure_pass=secret_val_999"
+    reply = configure(
+        store,
+        f"https://audiences.me/index.php cookie:{cookie} 然后马上签到",
+        client=_Fake(
+            {
+                "intent": "checkin",
+                "action_site": "audiences_me",
+                "reply": "已识别为添加站点并立即签到",
+                "sites": [
+                    {
+                        "url": "https://audiences.me/index.php",
+                        "cookie": f"cookie:{cookie}",
+                    }
+                ],
+            }
+        ),
+        dispatch=fake_dispatch,
+    )
+    added = next(site for site in store.get().sites if site.id == "audiences_me")
+    assert added.url == "https://audiences.me"
+    assert added.cookie == cookie
+    assert dispatched == [("checkin", "audiences_me")]
+    assert "观众：签到成功" in reply
+    assert cookie not in reply

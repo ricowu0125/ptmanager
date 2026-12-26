@@ -46,6 +46,19 @@ def test_env_fallbacks_and_cookie_header_stripping(tmp_path, monkeypatch):
     assert config.sites[0].cookie == "uid=1; pass=abc"
 
 
+def test_site_url_strips_php_index_path(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "sites:\n"
+        "  - id: audiences\n"
+        "    name: 观众\n"
+        "    url: https://audiences.me/index.php\n",
+        encoding="utf-8",
+    )
+    config = load_config(cfg_path)
+    assert config.sites[0].url == "https://audiences.me"
+
+
 def test_init_writes_config_once(tmp_path):
     target = tmp_path / "config.yaml"
     assert main(["--config", str(target), "init"]) == 0
