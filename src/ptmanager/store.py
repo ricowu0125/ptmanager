@@ -87,7 +87,7 @@ class ConfigStore:
                 "url": url,
                 "cookie": "",
                 "checkin": {"enabled": True, "method": "GET", "path": "/attendance.php"},
-                "search": {"enabled": False, "path": "/torrents.php", "download_path": "/download.php?id={id}"},
+                "search": {"enabled": True, "path": "/torrents.php", "download_path": "/download.php?id={id}"},
             }
             sites.append(found)
         else:
@@ -108,8 +108,10 @@ class ConfigStore:
         self._commit(raw)
 
     def set_site_enabled(self, site_id: str, feature: str, enabled: bool) -> None:
-        if feature not in {"checkin", "search"}:
-            raise ValueError("只能开关 checkin 或 search")
+        if feature == "search":
+            raise ValueError("所有已配置站点默认全部参与辅种和搜索，不支持单独开关")
+        if feature != "checkin":
+            raise ValueError("只能开关 checkin")
         raw = self._raw()
         sites = _site_list(raw)
         found = _find_site(sites, site_id)
@@ -230,8 +232,7 @@ def describe_sites(config: AppConfig) -> str:
     for site in config.sites:
         cookie = "已填写" if site.cookie else "未填写"
         checkin = "开" if site.checkin.enabled else "关"
-        search = "开" if site.search.enabled else "关"
-        lines.append(f"站点 {site.id}（{site.name}）：{site.url}，Cookie {cookie}，签到 {checkin}，搜索 {search}")
+        lines.append(f"站点 {site.id}（{site.name}）：{site.url}，Cookie {cookie}，签到 {checkin}，自动辅种")
     return "\n".join(lines)
 
 

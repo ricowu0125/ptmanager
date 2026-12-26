@@ -108,8 +108,8 @@ sites:
       # path: "/ajax.php"
       # body:
       #   action: attendance
+    # 所有已配置站点默认全部参与辅种与搜索，无需单站开关
     search:
-      enabled: false
       path: "/torrents.php"
       download_path: "/download.php?id={id}"
       extra_params:

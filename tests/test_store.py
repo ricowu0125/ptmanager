@@ -54,12 +54,17 @@ def test_site_and_cookie_round_trip_without_echoing_cookie(tmp_path):
     assert site.name == "馒头"
     assert site.cookie == ""
     assert site.checkin.enabled is True
-    assert site.search.enabled is False
+    assert site.search.enabled is True
 
     secret = "uid=1; pass=abc"
     store.set_site_cookie("mteam", secret)
     assert store.get().sites[0].cookie == secret
-    store.set_site_enabled("mteam", "search", True)
+    try:
+        store.set_site_enabled("mteam", "search", False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("辅种搜索不允许按站点关闭")
     assert store.get().sites[0].search.enabled is True
     text = describe_config(store.get())
     assert "mteam" in text and "已填写" in text and secret not in text

@@ -48,7 +48,7 @@ def test_commands_ignore_strangers_and_hide_tmdb_key(tmp_path):
     assert store.get().sites[0].cookie == cookie
     listed = execute("/sites", 5, store, _actions())
     assert "已填写" in listed and cookie not in listed
-    assert "搜索已开" in execute("/site search mteam on", 5, store, _actions())
+    assert "无需单独开关" in execute("/site search mteam off", 5, store, _actions())
     assert store.get().sites[0].search.enabled is True
 
 

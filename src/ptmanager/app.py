@@ -22,6 +22,7 @@ from ptmanager.models import StepResult
 from ptmanager.qbittorrent import QbError, open_qb
 from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
+from ptmanager.sites.nexusphp import is_placeholder
 
 log = logging.getLogger("ptmanager")
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
@@ -199,7 +200,7 @@ def _search_enabled(config: AppConfig) -> bool:
         return False
     if config.reseed.watch_dir:
         return True
-    return any(site.search.enabled for site in config.sites)
+    return any(site.type == "nexusphp" and not is_placeholder(site.url) for site in config.sites)
 
 
 def _quiet(app: FastAPI, kind: str, fn) -> None:

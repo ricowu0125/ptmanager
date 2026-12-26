@@ -94,15 +94,6 @@ class ReseedService:
         stats = {"added": 0, "checked": 0, "small": 0, "existing": 0}
         searched_sites = self._from_sites(qb, locals_, stats, budget, dry_run, results)
         verb = "将添加" if dry_run else "已添加"
-        disabled_sites = [
-            site.id
-            for site in self.config.sites
-            if site.type == "nexusphp" and site.cookie and not is_placeholder(site.url) and not site.search.enabled
-        ]
-        tip = ""
-        if stats["added"] == 0 and disabled_sites:
-            joined = "、".join(disabled_sites)
-            tip = f"（{joined} 未开辅种搜索，发 /site search {disabled_sites[0]} on 可开启）"
         if stats["added"] > 0:
             sites_text = "、".join(searched_sites) or "站点"
             results.append(
@@ -116,14 +107,14 @@ class ReseedService:
             results.append(
                 StepResult(
                     "info",
-                    f"自动辅种已查（{sites_text}）：检查 {stats['checked']} 个候选，暂无可辅种资源{tip}",
+                    f"自动辅种已查（{sites_text}）：检查 {stats['checked']} 个候选，暂无可辅种资源",
                 )
             )
         elif not any(item.level in {"warn", "error"} for item in results):
             results.append(
                 StepResult(
                     "info",
-                    f"自动辅种：暂无其他已开启辅种搜索的站点{tip}",
+                    "自动辅种：暂无其他已配置站点可辅种",
                 )
             )
         return results
@@ -193,10 +184,10 @@ class ReseedService:
         sites = [
             site
             for site in self.config.sites
-            if site.search.enabled and site.type == "nexusphp" and not is_placeholder(site.url)
+            if site.type == "nexusphp" and not is_placeholder(site.url)
         ]
         if not sites and not self.config.reseed.watch_dir:
-            results.append(StepResult("info", "没有开启搜索的站点，也没有 reseed.watch_dir"))
+            results.append(StepResult("info", "还没有配置可用于辅种的站点，也没有 reseed.watch_dir"))
             return []
         ordered = sorted(locals_, key=lambda item: item.total_bytes, reverse=True)
         day = today_text(self.config.scheduler.timezone)

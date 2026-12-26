@@ -260,8 +260,7 @@ class SearchService:
         ]
         if not valid:
             return [], "还没有可搜索的站点。请先发站点网址和 Cookie 给机器人。"
-        enabled = [site for site in valid if site.search.enabled]
-        return (enabled or valid), ""
+        return valid, ""
 
     def _find_site(self, target: str) -> SiteConfig | None:
         lowered = target.strip().lower()

@@ -495,9 +495,8 @@ def _site_summary_lines(config: AppConfig) -> list[str]:
     for site in config.sites:
         ck = "🟢 Cookie" if site.cookie else "🔴 无Cookie"
         ci = "签到开" if site.checkin.enabled else "签到关"
-        sr = "辅种搜开" if site.search.enabled else "辅种搜关"
         lines.append(
-            f"• <b>{_e(site.name)}</b> (<code>{_e(site.id)}</code>) — {ck} · {ci} · {sr}\n"
+            f"• <b>{_e(site.name)}</b> (<code>{_e(site.id)}</code>) — {ck} · {ci} · 自动辅种\n"
             f"  <code>{_e(site.url)}</code>"
         )
     return lines

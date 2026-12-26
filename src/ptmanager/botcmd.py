@@ -23,7 +23,6 @@ HELP = """可用命令：
 /site add 站点id 地址 显示名
 /site cookie 站点id 从浏览器复制的整段Cookie
 /site checkin 站点id on或off
-/site search 站点id on或off
 /site remove 站点id
 /update 从 Git 仓库拉取新版本并热部署（无需重启 Docker）
 /logs 查看最近调试日志，可加行数如 /logs 50
@@ -37,7 +36,6 @@ _SITE_USAGE = """用法：
 /site add 站点id https://站点地址 显示名
 /site cookie 站点id 整段Cookie
 /site checkin 站点id on
-/site search 站点id off
 /site remove 站点id"""
 
 
@@ -161,13 +159,15 @@ def _site_command(store: ConfigStore, arg: str) -> str:
                 return _SITE_USAGE
             store.set_site_cookie(pieces[1], pieces[2])
             return f"已更新 {pieces[1]} 的 Cookie"
-        if action in {"checkin", "search"}:
+        if action == "search":
+            return "所有已配置站点默认全部参与辅种与搜索，无需单独开关"
+        if action == "checkin":
             if len(parts) != 3:
                 return _SITE_USAGE
-            store.set_site_enabled(parts[1], action, _enabled(parts[2]))
-            state = "开" if _enabled(parts[2]) else "关"
-            label = "签到" if action == "checkin" else "搜索"
-            return f"{parts[1]} 的{label}已{state}"
+            flag = _enabled(parts[2])
+            store.set_site_enabled(parts[1], action, flag)
+            state = "开" if flag else "关"
+            return f"{parts[1]} 的签到已{state}"
         if action == "remove":
             if len(parts) != 2:
                 return _SITE_USAGE

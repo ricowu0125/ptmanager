@@ -807,7 +807,7 @@ def _pending_reseed(config: AppConfig, db: Database, infohashes: list[str]) -> l
     if not _search_on(config):
         return []
     day = today_text(config.scheduler.timezone)
-    sites = [site for site in config.sites if site.search.enabled and site.cookie and not is_placeholder(site.url)]
+    sites = [site for site in config.sites if site.type == "nexusphp" and site.cookie and not is_placeholder(site.url)]
     if not sites:
         return []
     pending = []
@@ -823,7 +823,7 @@ def _search_on(config: AppConfig) -> bool:
         return False
     if config.reseed.watch_dir:
         return True
-    return any(site.search.enabled and site.type == "nexusphp" and not is_placeholder(site.url) for site in config.sites)
+    return any(site.type == "nexusphp" and not is_placeholder(site.url) for site in config.sites)
 
 
 def _resolve_site_id(config: AppConfig, target: str) -> str:

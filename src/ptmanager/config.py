@@ -289,10 +289,16 @@ class CheckinSiteConfig(BaseModel):
 
 class SearchSiteConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    enabled: bool = False
+    enabled: bool = True
     path: str = "/torrents.php"
     download_path: str = "/download.php?id={id}"
     extra_params: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def always_enabled(cls, _value: object) -> bool:
+        # 所有已配置站点默认统一参与辅种和搜索，不提供单站关闭开关
+        return True
 
     @field_validator("extra_params", mode="before")
     @classmethod

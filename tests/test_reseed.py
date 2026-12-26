@@ -279,9 +279,10 @@ def test_search_for_reports_reseed_status_skips_origin_site_and_notifier_keeps_s
             return b""
 
     res = ReseedService(config, db, adapter_factory=lambda s: _Adapter(s)).search_for(fake, {local_hash})
-    # 不再回查来源站 aud，并给出明确辅种状态与未开启站点提示
-    assert queried == []
-    assert any("暂无其他已开启辅种搜索的站点" in item.message and "hdh" in item.message for item in res)
+    # 不再回查来源站 aud，但即使 hdh 配置里写了 enabled=False 也必须自动参与辅种搜索
+    assert all(site_id == "hdh" for site_id, _q in queried)
+    assert len(queried) >= 1
+    assert any("自动辅种已查（HDHome）" in item.message for item in res)
 
     # Notifier.emit：当同一批结果里有硬链接 ok 时，附带的辅种 info 汇总一并通知；纯空闲 info 保持静默
     sent = []

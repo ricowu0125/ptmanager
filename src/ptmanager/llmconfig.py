@@ -69,7 +69,7 @@ json 字段：
 - checkin_cron：5 段 cron 签到时间
 - update_repository、update_branch、update_token：Git 更新仓库、分支、Token
 - reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans、qb_no_auth：可选布尔开关
-- sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、search（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。
+- sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。（注：所有已配置站点默认统一参与辅种和搜索，无需配置 search 开关。）
 
 示例：{"intent":"config","action_site":"","action_query":"","action_indices":[],"action_torrent_id":"","action_lines":0,"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
 当前配置如下（所有密钥仅标明是否已填写）：
@@ -517,7 +517,7 @@ def _write_sites(raw: dict, sites: list[dict]) -> None:
                 "cookie": item["cookie"],
                 "checkin": checkin_block,
                 "search": {
-                    "enabled": False if item["search"] is None else item["search"],
+                    "enabled": True,
                     "path": "/torrents.php",
                     "download_path": "/download.php?id={id}",
                 },
@@ -547,12 +547,10 @@ def _write_sites(raw: dict, sites: list[dict]) -> None:
                 block["path"] = item["checkin_path"]
             if item["checkin_body"] is not None:
                 block["body"] = item["checkin_body"]
-        if item["search"] is not None:
-            block = found.get("search")
-            if not isinstance(block, dict):
-                block = {}
-                found["search"] = block
-            block["enabled"] = item["search"]
+        # 所有已配置站点默认全部参与辅种和搜索，强制保持 enabled=True
+        search_block = found.get("search")
+        if isinstance(search_block, dict) and search_block.get("enabled") is False:
+            search_block["enabled"] = True
     _prune_placeholder_example(current)
 
 
@@ -635,8 +633,7 @@ def _diff(before: AppConfig, after: AppConfig, secrets: list[str]) -> list[str]:
         if prev is None:
             cookie = "Cookie 已填写" if site.cookie else "Cookie 未填写"
             checkin = "开" if site.checkin.enabled else "关"
-            search = "开" if site.search.enabled else "关"
-            lines.append(f"站点 {site.id}（{site.name}）：{show(site.url)}，{cookie}，签到 {checkin}，搜索 {search}")
+            lines.append(f"站点 {site.id}（{site.name}）：{show(site.url)}，{cookie}，签到 {checkin}，自动辅种")
             continue
         bits: list[str] = []
         if prev.url != site.url:
