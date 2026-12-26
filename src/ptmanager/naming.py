@@ -49,12 +49,24 @@ def has_cjk(text: str) -> bool:
 
 
 def parse_release(name: str) -> tuple[str, int | None]:
+    # 先去掉末尾视频扩展名，避免无年份剧集把 mkv/mp4 留在标题里
+    if Path(name).suffix.lower() in VIDEO_SUFFIXES:
+        name = Path(name).stem
     text = name.replace(".", " ").replace("_", " ")
     text = re.sub(r"[\[\]【】()（）]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     match = _YEAR.search(text)
     year = int(match.group()) if match else None
     head = text[: match.start()] if match else text
+    # 无年份时，直接从季集/分辨率标记截断，避免把 AMZN/WEB-DL/DDP5.1/FLUX 带进 TMDB 搜索词
+    if year is None:
+        cut_positions = [
+            m.start()
+            for pat in (_EPISODE, _X_EPISODE, _SEASON_ONLY, _EN_SEASON, _JUNK)
+            if (m := pat.search(head)) is not None and m.start() > 0
+        ]
+        if cut_positions:
+            head = head[: min(cut_positions)]
     head = _EPISODE.sub(" ", head)
     head = _X_EPISODE.sub(" ", head)
     head = _SEASON_ONLY.sub(" ", head)

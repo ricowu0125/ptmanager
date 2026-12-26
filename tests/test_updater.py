@@ -218,3 +218,19 @@ def test_github_https_updater_downloads_tarball_and_tracks_revision(tmp_path):
     assert "1111111 → 2222222" in res2.message
     assert current_revision(checkout) == "2222222"
     assert len(installed) == 1
+
+
+def test_restart_argv_puts_config_before_subcommand_and_update_lock_prevents_race(tmp_path):
+    from ptmanager.updater import _UPDATE_LOCK, restart_argv
+
+    argv = restart_argv(tmp_path / "config.yaml")
+    assert argv[-3:] == ["--config", str(tmp_path / "config.yaml"), "serve"]
+
+    config = AppConfig(update=UpdateConfig(enabled=True))
+    assert _UPDATE_LOCK.acquire(blocking=False)
+    try:
+        busy = Updater(config).run(manual=True)
+        assert busy.restart is False
+        assert "正在检查或拉取更新" in busy.message
+    finally:
+        _UPDATE_LOCK.release()

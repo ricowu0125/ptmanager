@@ -62,6 +62,10 @@ def test_bilingual_and_season_only_queries_and_bdmv_layout():
     assert "爱情公寓" in q3 and "iPartment" in q3
     assert y3 == 2011
 
+    q4, y4 = search_queries("Harry.Potter.S01E01.2160p.AMZN.WEB-DL.DDP5.1.Atmos.DV.H.265-FLUX.mkv")
+    assert q4 == ["Harry Potter"]
+    assert y4 is None
+
     root = Path("/library")
     bdmv = plan_layout(
         root,

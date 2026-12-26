@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -21,6 +22,7 @@ log = logging.getLogger("ptmanager.updater")
 
 _RELEASE_META = ".ptmanager-release.json"
 _GITHUB_RE = re.compile(r"^/([^/]+)/([^/]+?)(?:\.git)?/?$")
+_UPDATE_LOCK = threading.Lock()
 
 
 class UpdateError(RuntimeError):
@@ -93,13 +95,16 @@ def running_from(root: Path) -> bool:
         return False
 
 
+def restart_argv(config_path: Path) -> list[str]:
+    return [sys.executable, "-m", "ptmanager", "--config", str(config_path), "serve"]
+
+
 def restart_process(config_path: Path, pythonpath: str = "") -> None:
     env = os.environ.copy()
     if pythonpath:
         existing = [part for part in env.get("PYTHONPATH", "").split(os.pathsep) if part and part != pythonpath]
         env["PYTHONPATH"] = os.pathsep.join([pythonpath, *existing])
-    argv = [sys.executable, "-m", "ptmanager", "serve", "--config", str(config_path)]
-    os.execve(sys.executable, argv, env)
+    os.execve(sys.executable, restart_argv(config_path), env)
 
 
 def redact(text: str, secret: str) -> str:
@@ -120,6 +125,8 @@ class Updater:
         options = self.config.update
         if not options.enabled and not manual:
             return UpdateResult("info", "自动更新已关闭")
+        if not _UPDATE_LOCK.acquire(blocking=False):
+            return UpdateResult("info", "后台正在检查或拉取更新，请稍候几秒后再看")
         try:
             repository = resolve_repository(self.config)
             gh = parse_github_repo(repository)
@@ -131,8 +138,10 @@ class Updater:
             return UpdateResult("error", redact(str(exc), self.config.update.token))
         except subprocess.TimeoutExpired:
             return UpdateResult("error", "拉取超时")
-        except FileNotFoundError:
-            return UpdateResult("error", "没有找到 git，无法自动更新")
+        except OSError as exc:
+            return UpdateResult("error", redact(f"更新失败：{exc}", self.config.update.token))
+        finally:
+            _UPDATE_LOCK.release()
 
     def _run_github_http(self, root: Path, owner: str, repo: str, branch: str) -> UpdateResult:
         if root.exists() and (root / ".git").exists() and self._dirty(root):
@@ -234,7 +243,7 @@ class Updater:
     def _apply_tarball(self, root: Path, data: bytes, sha: str, subject: str) -> int:
         root.mkdir(parents=True, exist_ok=True)
         old_pyproject = (root / "pyproject.toml").read_bytes() if (root / "pyproject.toml").is_file() else b""
-        with tempfile.TemporaryDirectory(prefix="pt-upd-") as tmp:
+        with tempfile.TemporaryDirectory(prefix=".pt-upd-", dir=root) as tmp:
             tmp_path = Path(tmp)
             archive = tmp_path / "repo.tar.gz"
             archive.write_bytes(data)
@@ -246,7 +255,7 @@ class Updater:
                     member_path = Path(member.name)
                     if member_path.is_absolute() or ".." in member_path.parts:
                         raise UpdateError("代码包包含不安全路径")
-                tf.extractall(extract_dir)
+                tf.extractall(extract_dir, filter="data")
             subdirs = [p for p in extract_dir.iterdir() if p.is_dir()]
             if len(subdirs) != 1:
                 raise UpdateError("代码包结构无法识别")
@@ -270,10 +279,7 @@ class Updater:
                 if dst.exists() or dst.is_symlink():
                     shutil.move(str(dst), str(backup / name))
                 if src_item.exists():
-                    if src_item.is_dir():
-                        shutil.copytree(src_item, dst)
-                    else:
-                        shutil.copy2(src_item, dst)
+                    shutil.move(str(src_item), str(dst))
                     changed += 1
 
             # 如果存在旧的 .git 目录，移除它避免后续 git status 与 tarball 文件状态冲突
@@ -441,8 +447,8 @@ class Updater:
                 timeout=45,
                 env=_git_env(),
             )
-        except FileNotFoundError:
-            raise
+        except FileNotFoundError as exc:
+            raise UpdateError("没有找到 git，无法自动更新") from exc
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "git 命令失败").strip()
             raise UpdateError(redact(detail, token))
