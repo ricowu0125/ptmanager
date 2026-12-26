@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import difflib
 import hashlib
 import io
 import logging
 from pathlib import Path
 import re
 import struct
+import unicodedata
 import zipfile
 
 import httpx
@@ -635,9 +637,106 @@ def _atomic_write_utf8(dest: Path, content: str) -> None:
     tmp.replace(dest)
 
 
+_NON_ALNUM_CJK_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+_FILTER_S_E_RE = re.compile(r"(?i)(?<![a-z0-9])s(\d{1,2})\s*e(\d{1,3})(?![0-9])")
+_FILTER_CN_SEASON_RE = re.compile(r"第\s*([一二三四五六七八九十百零\d]+)\s*季")
+_FILTER_CN_EP_RE = re.compile(r"第\s*([一二三四五六七八九十百零\d]+)\s*[集话]")
+_FILTER_EN_SEASON_RE = re.compile(r"(?i)(?<![a-z0-9])(?:season\s*(\d{1,2})|s(\d{1,2}))(?![a-z0-9])")
+_FILTER_EN_EP_RE = re.compile(r"(?i)(?<![a-z0-9])(?:ep?|episode)\s*(\d{1,3})(?![a-z0-9])")
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _parse_cn_or_int(raw: str) -> int | None:
+    text = raw.strip()
+    if text.isdigit():
+        return int(text)
+    if not text:
+        return None
+    if text == "十":
+        return 10
+    if "十" in text:
+        left, _, right = text.partition("十")
+        tens = _CN_DIGITS.get(left, 1) if left else 1
+        ones = _CN_DIGITS.get(right, 0) if right else 0
+        return tens * 10 + ones
+    if len(text) == 1 and text in _CN_DIGITS:
+        return _CN_DIGITS[text]
+    return None
+
+
+def _normalize_fuzzy(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text).lower()
+    return _NON_ALNUM_CJK_RE.sub("", nfkc)
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+def _extract_filter_parts(query_filter: str) -> tuple[list[str], int | None, int | None]:
+    text = unicodedata.normalize("NFKC", query_filter).strip()
+    season: int | None = None
+    episode: int | None = None
+
+    m = _FILTER_S_E_RE.search(text)
+    if m:
+        season, episode = int(m.group(1)), int(m.group(2))
+        text = _FILTER_S_E_RE.sub(" ", text)
+
+    if season is None:
+        m = _FILTER_CN_SEASON_RE.search(text)
+        if m:
+            parsed = _parse_cn_or_int(m.group(1))
+            if parsed is not None:
+                season = parsed
+                text = _FILTER_CN_SEASON_RE.sub(" ", text)
+
+    if season is None:
+        m = _FILTER_EN_SEASON_RE.search(text)
+        if m:
+            season = int(m.group(1) or m.group(2))
+            text = _FILTER_EN_SEASON_RE.sub(" ", text)
+
+    if episode is None:
+        m = _FILTER_CN_EP_RE.search(text)
+        if m:
+            parsed = _parse_cn_or_int(m.group(1))
+            if parsed is not None:
+                episode = parsed
+                text = _FILTER_CN_EP_RE.sub(" ", text)
+
+    if episode is None:
+        m = _FILTER_EN_EP_RE.search(text)
+        if m:
+            episode = int(m.group(1))
+            text = _FILTER_EN_EP_RE.sub(" ", text)
+
+    tokens = [_normalize_fuzzy(tok) for tok in re.split(r"[\s/\\|,:：·・•_\-]+", text) if tok.strip()]
+    tokens = [tok for tok in tokens if tok]
+    return tokens, season, episode
+
+
+def _matches_season_ep(rel_lower: str, season: int | None, episode: int | None) -> bool:
+    if season is not None:
+        s_re = rf"(?<![0-9])(?:season\s*0?{season}|s0?{season}(?=e\d|[^a-z0-9]|$)|第\s*0?{season}\s*季)(?![0-9])"
+        if not re.search(s_re, rel_lower):
+            return False
+    if episode is not None:
+        e_re = rf"(?<![0-9])(?:e0?{episode}|ep\s*0?{episode}|第\s*0?{episode}\s*[集话])(?![0-9])"
+        if not re.search(e_re, rel_lower):
+            return False
+    return True
+
+
+def _title_norm_for_path(rel: Path) -> str:
+    top = rel.parts[0] if len(rel.parts) > 1 else rel.stem
+    stripped = re.sub(r"[\(（]?(?:19|20)\d{2}[\)）]?", "", top)
+    return _normalize_fuzzy(stripped)
+
+
 def _scan_library_videos(root: Path, *, query_filter: str = "") -> list[Path]:
-    needle = query_filter.strip().lower()
-    videos: list[Path] = []
+    all_videos: list[tuple[Path, Path]] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
@@ -646,10 +745,62 @@ def _scan_library_videos(root: Path, *, query_filter: str = "") -> list[Path]:
             continue
         if is_in_disc_folder(path):
             continue
-        if needle and needle not in str(path.relative_to(root)).lower():
+        all_videos.append((path, path.relative_to(root)))
+
+    raw_query = query_filter.strip()
+    if not raw_query:
+        return [path for path, _rel in all_videos]
+
+    tokens, season, episode = _extract_filter_parts(raw_query)
+    full_norm = "".join(tokens)
+
+    # 第一轮：忽略标点/中点/全半角/空格，支持多关键词 AND + 中英文季集别名（如「哈利波特」「一级方程式第4季」「f1 狂飙」）
+    tier1: list[Path] = []
+    for path, rel in all_videos:
+        rel_str = str(rel)
+        rel_lower = unicodedata.normalize("NFKC", rel_str).lower()
+        if not _matches_season_ep(rel_lower, season, episode):
             continue
-        videos.append(path)
-    return videos
+        rel_norm = _normalize_fuzzy(rel_str)
+        if not tokens or all(tok in rel_norm for tok in tokens):
+            tier1.append(path)
+    if tier1:
+        return tier1
+
+    if not full_norm:
+        return []
+
+    # 第二轮模糊兜底：仅当第一轮无命中时，对片名目录执行有序子序列（如「一级争胜」→「一级方程式：疾速争胜」）与拼写容错匹配
+    scored: list[tuple[float, Path]] = []
+    min_subseq_len = 2 if has_cjk(full_norm) else 3
+    for path, rel in all_videos:
+        rel_str = str(rel)
+        rel_lower = unicodedata.normalize("NFKC", rel_str).lower()
+        if not _matches_season_ep(rel_lower, season, episode):
+            continue
+        title_norm = _title_norm_for_path(rel)
+        stem_norm = _normalize_fuzzy(rel.stem)
+        candidates_norm = [c for c in (title_norm, stem_norm) if c]
+        if not candidates_norm:
+            continue
+
+        best_score = 0.0
+        for cand in candidates_norm:
+            if len(full_norm) >= min_subseq_len and _is_subsequence(full_norm, cand):
+                coverage = len(full_norm) / max(len(cand), 1)
+                best_score = max(best_score, 0.8 + 0.2 * coverage)
+            if len(full_norm) >= 3:
+                ratio = difflib.SequenceMatcher(None, full_norm, cand).ratio()
+                if ratio >= 0.65:
+                    best_score = max(best_score, ratio)
+        if best_score > 0:
+            scored.append((best_score, path))
+
+    if not scored:
+        return []
+    top_score = max(score for score, _ in scored)
+    cutoff = max(0.65, top_score - 0.10)
+    return [path for score, path in scored if score >= cutoff]
 
 
 def _infer_title_year(video_path: Path, src_name: str) -> tuple[str, int | None]:

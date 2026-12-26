@@ -432,7 +432,7 @@ def run_service(config_path: Path) -> None:
         if "subtitles" in db.active_locks():
             return render_notice_card("字幕任务运行中", "⏳", "上一轮中文字幕任务还在后台进行中，完成后会自动推送结果。")
         mode_text = "补齐中文字幕" if go else "扫描媒体库中文字幕"
-        scope = f"「{query_filter}」" if query_filter else "整个硬链接媒体库（可发 /sub 片名 精准筛选）"
+        scope = f"「{query_filter}」" if query_filter else "整个硬链接媒体库（可发 /sub 片名 模糊筛选）"
 
         def worker() -> None:
             results = subtitles_job(query_filter, dry_run=not go)

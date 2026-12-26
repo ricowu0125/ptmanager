@@ -447,3 +447,38 @@ def test_backfill_handles_all_video_formats_and_skips_only_disc_structures(tmp_p
     assert "00001.m2ts" not in text
     assert "VTS_01_1.VOB" not in text
     assert ".iso" not in text
+
+
+def test_sub_library_filter_supports_fuzzy_punctuation_season_and_typo_matching(tmp_path):
+    lib = tmp_path / "lib"
+    write_file(lib, "哈利·波特 (2026)/Season 1/哈利·波特 S01E01.mkv", 64)
+    write_file(lib, "一级方程式：疾速争胜 (2019)/Season 4/一级方程式：疾速争胜 - S04E01.mkv", 64)
+    write_file(lib, "一级方程式：疾速争胜 (2019)/Season 1/一级方程式：疾速争胜 - S01E01.mkv", 64)
+    write_file(lib, "F1：狂飙飞车 (2025)/F1：狂飙飞车 (2025).mkv", 64)
+    write_file(lib, "Inception (2010)/Inception (2010).mkv", 64)
+
+    svc = SubtitleService(AppConfig(data_dir=str(tmp_path / "data"), subtitles=SubtitlesConfig(enabled=True)))
+
+    def matched_names(q: str) -> str:
+        return "\n".join(r.message for r in svc.backfill_library(lib, query_filter=q, dry_run=True))
+
+    # 1. 忽略中点/冒号/空格
+    assert "哈利·波特 S01E01.mkv" in matched_names("哈利波特")
+    assert "F1：狂飙飞车 (2025).mkv" in matched_names("f1 狂飙")
+
+    # 2. 中文季集别名（「第四季」「第4季」「S04」匹配 Season 4，不误命中 Season 1）
+    s4_cn = matched_names("一级方程式第四季")
+    assert "S04E01.mkv" in s4_cn and "S01E01.mkv" not in s4_cn
+    s4_en = matched_names("一级方程式 s4")
+    assert "S04E01.mkv" in s4_en and "S01E01.mkv" not in s4_en
+
+    # 3. 缩写/跳跃子序列模糊兜底（「一级争胜」→「一级方程式：疾速争胜」）
+    abbr = matched_names("一级争胜")
+    assert "一级方程式：疾速争胜" in abbr and "狂飙飞车" not in abbr
+
+    # 4. 英文轻微拼写容错（「incepiton」→「Inception」）
+    typo = matched_names("incepiton")
+    assert "Inception (2010).mkv" in typo and "哈利·波特" not in typo
+
+    # 5. 完全无关关键词仍返回无匹配
+    assert "没有找到可检查的视频" in matched_names("完全不存在的电影xyz")
