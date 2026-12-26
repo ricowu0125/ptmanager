@@ -7,6 +7,7 @@ from ptmanager.config import AppConfig
 from ptmanager.models import StepResult
 from ptmanager.store import format_update_interval
 from ptmanager.telegram import BotReply
+from ptmanager.textutil import human_bytes
 
 _LEVEL_ICON = {
     "ok": "✅",
@@ -31,6 +32,79 @@ _CHECKIN_ICON = {
     "failed": "🔴",
 }
 
+_QB_STATE_LABEL = {
+    "downloading": ("⬇️", "下载中"),
+    "forcedDL": ("⚡", "强制下载"),
+    "metaDL": ("🔎", "获取元数据"),
+    "stalledDL": ("⏳", "等待连接"),
+    "queuedDL": ("🕒", "排队等待"),
+    "pausedDL": ("⏸", "已暂停"),
+    "stoppedDL": ("⏸", "已停止"),
+    "checkingDL": ("🔍", "校验中"),
+    "checkingResumeData": ("🔍", "恢复校验"),
+    "allocating": ("💾", "分配空间"),
+    "moving": ("📦", "移动中"),
+    "error": ("❌", "任务出错"),
+    "missingFiles": ("❌", "文件缺失"),
+}
+_INCOMPLETE_STATES = {
+    "downloading",
+    "forcedDL",
+    "metaDL",
+    "stalledDL",
+    "queuedDL",
+    "pausedDL",
+    "stoppedDL",
+    "checkingDL",
+    "checkingResumeData",
+    "allocating",
+    "moving",
+}
+_STATE_PRIORITY = {
+    "downloading": 5,
+    "forcedDL": 5,
+    "metaDL": 4,
+    "checkingDL": 3,
+    "checkingResumeData": 3,
+    "allocating": 3,
+    "moving": 3,
+    "stalledDL": 2,
+    "queuedDL": 1,
+    "pausedDL": 0,
+    "stoppedDL": 0,
+}
+
+
+def collect_download_progress(torrents: list[dict]) -> tuple[list[dict], list[dict], int, int]:
+    """拆分正在下载的任务、最近完成的任务以及总下载/上传速率。"""
+    downloading: list[dict] = []
+    completed: list[dict] = []
+    total_dl = 0
+    total_up = 0
+    for item in torrents:
+        dlspeed = max(0, int(item.get("dlspeed") or 0))
+        upspeed = max(0, int(item.get("upspeed") or 0))
+        total_dl += dlspeed
+        total_up += upspeed
+        progress = float(item.get("progress") or 0.0)
+        state = str(item.get("state") or "")
+        if progress < 0.999 or state in _INCOMPLETE_STATES:
+            downloading.append(item)
+        elif int(item.get("completion_on") or 0) > 0:
+            completed.append(item)
+
+    downloading.sort(
+        key=lambda t: (
+            1 if int(t.get("dlspeed") or 0) > 0 else 0,
+            _STATE_PRIORITY.get(str(t.get("state") or ""), 2),
+            int(t.get("dlspeed") or 0),
+            float(t.get("progress") or 0.0),
+        ),
+        reverse=True,
+    )
+    completed.sort(key=lambda t: int(t.get("completion_on") or 0), reverse=True)
+    return downloading, completed[:5], total_dl, total_up
+
 DEFAULT_SEARCH_PAGE_SIZE = 6
 
 
@@ -47,7 +121,8 @@ def render_help_card() -> BotReply:
             "• <code>/search 关键词</code>（简写 <code>/s</code>）：搜索 PT 站点并展示卡片，点按钮直接下到 qB\n"
             "• <code>/search @站点id 关键词</code>：只在指定站点搜索\n"
             "• <code>/search go 关键词</code>：搜索并自动选最优种子推送给 qB\n"
-            "• <code>/dl 1</code> 或 <code>/dl 1 3</code>：按编号下载；发 <code>/dl</code> 重看上次列表"
+            "• <code>/dl 1</code> 或 <code>/dl 1 3</code>：按编号下载；发 <code>/dl</code> 重看上次列表\n"
+            "• <code>/progress</code>（简写 <code>/p</code>）：查看 qB 正在下载的任务进度与实时速度"
             "</blockquote>",
             "<b>🔗 媒体库整理与入库</b>\n"
             "<blockquote>"
@@ -65,7 +140,7 @@ def render_help_card() -> BotReply:
         ]
     )
     buttons = (
-        (("📊 运行状态", "act:status"), ("✅ 立即签到", "act:checkin")),
+        (("📊 运行状态", "act:status"), ("⬇️ 下载进度", "act:progress"), ("✅ 立即签到", "act:checkin")),
         (("🔗 硬链接预览", "act:link_preview"), ("🧹 整理预览", "act:tidy_preview")),
         (("⚙️ 查看配置", "act:config"), ("🌐 站点状态", "act:sites")),
     )
@@ -80,6 +155,8 @@ def render_status_card(
     pending_link: int,
     waiting_reseed: int,
     latest_checkins: dict[str, dict],
+    downloading_count: int = 0,
+    total_dl_speed: int = 0,
     edit_in_place: bool = False,
 ) -> BotReply:
     sections: list[str] = ["📊 <b>PT 管家 · 运行仪表盘</b>"]
@@ -92,6 +169,9 @@ def render_status_card(
             f"🟢 qBittorrent：<code>{_e(qb_version)}</code>",
             f"{pending_dot} 待硬链接：<code>{pending_link}</code> 个  ·  待校验辅种：<code>{waiting_reseed}</code> 个",
         ]
+        if downloading_count > 0:
+            speed_str = f"（⬇️ {_format_speed(total_dl_speed)}）" if total_dl_speed > 0 else "（等待连接）"
+            qb_lines.append(f"⬇️ 正在下载：<code>{downloading_count}</code> 个{speed_str}")
     qb_lines.append(f"📥 下载目录：<code>{_e(config.paths.local_prefix or '未设置')}</code>")
     qb_lines.append(f"🎬 硬链接库：<code>{_e(config.hardlink.root or '未设置')}</code>")
     sections.append("<b>📥 下载器与媒体库</b>\n<blockquote>" + "\n".join(qb_lines) + "</blockquote>")
@@ -122,8 +202,56 @@ def render_status_card(
     sections.append("<b>⚙️ 自动化状态</b>\n<blockquote>" + "\n".join(auto_lines) + "</blockquote>")
 
     buttons = (
-        (("✅ 立即签到", "act:checkin"), ("🔗 硬链接预览", "act:link_preview"), ("🔄 刷新", "act:status_refresh")),
-        (("🧹 整理预览", "act:tidy_preview"), ("⚙️ 完整配置", "act:config"), ("⬆️ 检查更新", "act:update")),
+        (("⬇️ 下载进度", "act:progress"), ("✅ 立即签到", "act:checkin"), ("🔄 刷新", "act:status_refresh")),
+        (("🔗 硬链接预览", "act:link_preview"), ("🧹 整理预览", "act:tidy_preview"), ("⚙️ 配置", "act:config")),
+        (("⬆️ 检查更新", "act:update"),),
+    )
+    return BotReply(text="\n\n".join(sections), html=True, buttons=buttons, edit_in_place=edit_in_place)
+
+
+def render_progress_card(
+    downloading: list[dict],
+    *,
+    recent_completed: list[dict] | None = None,
+    total_dl_speed: int = 0,
+    total_up_speed: int = 0,
+    checked_at: str = "",
+    edit_in_place: bool = False,
+) -> BotReply:
+    stamp_part = f"  ·  更新于 <code>{_e(checked_at)}</code>" if checked_at else ""
+    speed_line = (
+        f"总速率：⬇️ <code>{_format_speed(total_dl_speed)}</code>  ·  ⬆️ <code>{_format_speed(total_up_speed)}</code>"
+        f"{stamp_part}"
+    )
+
+    if not downloading:
+        sections = [
+            "📥 <b>下载进度</b>",
+            f"<blockquote>🟢 当前没有正在下载的任务\n{speed_line}</blockquote>",
+        ]
+        if recent_completed:
+            rec_lines: list[str] = []
+            for item in recent_completed[:5]:
+                size_val = int(item.get("size") or item.get("total_size") or 0)
+                size_part = f"<code>{human_bytes(size_val)}</code> · " if size_val > 0 else ""
+                name = _short(str(item.get("name") or "未命名"), 58)
+                rec_lines.append(f"• {size_part}{_e(name)}")
+            sections.append("<b>✅ 最近已完成</b>\n<blockquote>" + "\n".join(rec_lines) + "</blockquote>")
+        buttons = (
+            (("🔄 刷新进度", "act:progress_refresh"), ("🔗 硬链接预览", "act:link_preview"), ("📊 仪表盘", "act:status")),
+        )
+        return BotReply(text="\n\n".join(sections), html=True, buttons=buttons, edit_in_place=edit_in_place)
+
+    shown = downloading[:10]
+    header = f"📥 <b>正在下载（{len(downloading)} 个）</b>\n{speed_line}"
+    sections = [header]
+    for idx, item in enumerate(shown, start=1):
+        sections.append(_format_progress_item(idx, item))
+    if len(downloading) > len(shown):
+        sections.append(f"<i>… 另有 {len(downloading) - len(shown)} 个任务未展开</i>")
+
+    buttons = (
+        (("🔄 刷新进度", "act:progress_refresh"), ("📊 运行仪表盘", "act:status")),
     )
     return BotReply(text="\n\n".join(sections), html=True, buttons=buttons, edit_in_place=edit_in_place)
 
@@ -286,7 +414,7 @@ def render_download_results(
         sections.append("<b>🔀 其他候选版本</b>\n<blockquote>" + "\n".join(alt_lines) + "</blockquote>")
         for i in range(0, len(alt_btns), 2):
             buttons.append(tuple(alt_btns[i : i + 2]))
-    buttons.append((("📄 查看搜索列表", "sp:1"), ("📊 查看状态", "act:status")))
+    buttons.append((("⬇️ 查看下载进度", "act:progress"), ("📄 搜索列表", "sp:1"), ("📊 仪表盘", "act:status")))
     return BotReply(text="\n\n".join(sections), html=True, buttons=tuple(buttons))
 
 
@@ -386,3 +514,55 @@ def _short(text: str, limit: int) -> str:
     if len(compact) <= limit:
         return compact
     return compact[: limit - 1] + "…"
+
+
+def _format_progress_item(idx: int, item: dict) -> str:
+    state = str(item.get("state") or "")
+    icon, label = _QB_STATE_LABEL.get(state, ("📥", state or "下载中"))
+    progress = max(0.0, min(1.0, float(item.get("progress") or 0.0)))
+    pct = f"{progress * 100:.1f}%"
+    total_size = int(item.get("size") or item.get("total_size") or 0)
+    completed = int(item.get("completed") or 0)
+    if completed <= 0 and total_size > 0 and progress > 0:
+        completed = int(total_size * progress)
+    dlspeed = max(0, int(item.get("dlspeed") or 0))
+    eta = int(item.get("eta") or -1)
+
+    meta = [f"{icon} <b>{_e(label)}</b>"]
+    if dlspeed > 0:
+        meta.append(f"⬇️ <code>{_format_speed(dlspeed)}</code>")
+    eta_text = _format_eta(eta)
+    if eta_text:
+        meta.append(f"⏱ <code>{eta_text}</code>")
+    head = f"<b>#{idx}</b>  " + " · ".join(meta)
+
+    title = _short(str(item.get("name") or "未命名"), 88)
+    bar = _progress_bar(progress)
+    size_part = f" · <code>{human_bytes(completed)} / {human_bytes(total_size)}</code>" if total_size > 0 else ""
+    body = f"<b>{_e(title)}</b>\n<code>{bar} {pct}</code>{size_part}"
+    return f"{head}\n<blockquote>{body}</blockquote>"
+
+
+def _progress_bar(progress: float, width: int = 10) -> str:
+    clamped = max(0.0, min(1.0, progress))
+    filled = int(round(clamped * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _format_speed(bytes_per_sec: int) -> str:
+    return f"{human_bytes(max(0, bytes_per_sec))}/s"
+
+
+def _format_eta(seconds: int) -> str:
+    if seconds <= 0 or seconds >= 8640000:
+        return ""
+    if seconds < 60:
+        return f"{seconds}秒"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}分{sec:02d}秒"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}小时{minutes:02d}分"
+    days, hours = divmod(hours, 24)
+    return f"{days}天{hours}小时"

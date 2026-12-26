@@ -10,6 +10,7 @@ HELP = """可用命令：
 /status 查看 qB、签到和辅种
 /search 关键词 搜索 PT 种子（可加 @站点id 指定站点；/search go 关键词 搜索并自动选种推送给 qB）
 /dl 编号 从最近搜索结果下载种子并推送给 qB（如 /dl 1 或 /dl 1 3，无参数看上次结果）
+/progress 查看 qB 正在下载的任务进度与速度（简写 /p）
 /checkin 立即签到，可加站点 id
 /link 预览硬链接
 /link go 执行硬链接，并接着辅种
@@ -53,6 +54,7 @@ class CommandActions:
     logs: Callable[[int], Any] | None = None
     search: Callable[[str], Any] | None = None
     download: Callable[[str], Any] | None = None
+    progress: Callable[[], Any] | None = None
     help_reply: Callable[[], Any] | None = None
     config_reply: Callable[[], Any] | None = None
     sites_reply: Callable[[], Any] | None = None
@@ -113,6 +115,10 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
         if actions.download is None:
             return "当前未启用下载功能"
         return actions.download(arg)
+    if command in {"progress", "p", "downloading"}:
+        if actions.progress is None:
+            return "当前未启用下载进度查询"
+        return actions.progress()
     if command == "checkin":
         return actions.checkin(arg or None)
     if command == "link":

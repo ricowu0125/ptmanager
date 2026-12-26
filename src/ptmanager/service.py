@@ -36,14 +36,16 @@ from ptmanager.search import (
 from ptmanager.sites.nexusphp import is_placeholder
 from ptmanager.store import ConfigStore
 from ptmanager.telegram import BotReply, ReplyPayload, TelegramBot
-from ptmanager.timeutil import today_text
+from ptmanager.timeutil import now_text, today_text
 from ptmanager.tmdb import TmdbClient
 from ptmanager.ui import (
+    collect_download_progress,
     render_config_card,
     render_download_results,
     render_help_card,
     render_logs_card,
     render_notice_card,
+    render_progress_card,
     render_search_page,
     render_sites_card,
     render_status_card,
@@ -189,10 +191,17 @@ def run_service(config_path: Path) -> None:
         qb_version: str | None = None
         qb_error: str | None = None
         pending = 0
+        downloading_count = 0
+        total_dl_speed = 0
         try:
             with open_qb(current, timeout=5) as qb:
                 qb_version = qb.version()
-                for torrent in qb.torrents("completed"):
+                all_torrents = qb.torrents()
+                downloading, _recent, total_dl_speed, _up = collect_download_progress(all_torrents)
+                downloading_count = len(downloading)
+                for torrent in all_torrents:
+                    if float(torrent.get("progress") or 0) < 0.999:
+                        continue
                     if not in_download_dir(
                         str(torrent.get("save_path") or ""),
                         current.paths.qb_prefix,
@@ -214,6 +223,27 @@ def run_service(config_path: Path) -> None:
             pending_link=pending,
             waiting_reseed=waiting,
             latest_checkins=latest,
+            downloading_count=downloading_count,
+            total_dl_speed=total_dl_speed,
+            edit_in_place=edit_in_place,
+        )
+
+    def progress_card(*, edit_in_place: bool = False) -> BotReply:
+        current = store.get()
+        try:
+            with open_qb(current, timeout=8) as qb:
+                all_torrents = qb.torrents()
+        except QbError as exc:
+            return render_notice_card("查询下载进度失败", "❌", str(exc))
+        downloading, recent_completed, total_dl, total_up = collect_download_progress(all_torrents)
+        stamp = now_text(current.scheduler.timezone)
+        clock = stamp[11:19] if len(stamp) >= 19 else stamp
+        return render_progress_card(
+            downloading,
+            recent_completed=recent_completed,
+            total_dl_speed=total_dl,
+            total_up_speed=total_up,
+            checked_at=clock,
             edit_in_place=edit_in_place,
         )
 
@@ -370,6 +400,8 @@ def run_service(config_path: Path) -> None:
         reply: BotReply | None = None
         if intent == "status":
             reply = status_card()
+        elif intent == "progress":
+            reply = progress_card()
         elif intent == "search":
             query = str(data.get("action_query") or "").strip()
             raw_site = str(data.get("action_site") or "").strip()
@@ -476,6 +508,10 @@ def run_service(config_path: Path) -> None:
             return status_card(edit_in_place=False)
         if cb_data == "act:status_refresh":
             return status_card(edit_in_place=True)
+        if cb_data == "act:progress":
+            return progress_card(edit_in_place=False)
+        if cb_data == "act:progress_refresh":
+            return progress_card(edit_in_place=True)
         if cb_data == "act:checkin":
             notifier.send("✅ 正在执行全部站点签到，请稍候...")
             return checkin_card(None)
@@ -520,6 +556,7 @@ def run_service(config_path: Path) -> None:
         logs=logs_card,
         search=search_command,
         download=download_command,
+        progress=progress_card,
         help_reply=render_help_card,
         config_reply=lambda: render_config_card(store.get()),
         sites_reply=lambda: render_sites_card(store.get()),

@@ -4,14 +4,18 @@ import json
 
 import httpx
 
+from ptmanager.botcmd import CommandActions, execute
 from ptmanager.config import AppConfig, HardlinkConfig, PathConfig, QbConfig, SiteConfig, TelegramConfig, TmdbConfig
 from ptmanager.models import StepResult
+from ptmanager.store import ConfigStore
 from ptmanager.telegram import BotReply, TelegramBot
 from ptmanager.ui import (
+    collect_download_progress,
     render_config_card,
     render_download_results,
     render_help_card,
     render_logs_card,
+    render_progress_card,
     render_search_page,
     render_sites_card,
     render_status_card,
@@ -222,3 +226,95 @@ def test_telegram_poll_catches_handler_exceptions_instead_of_crashing():
 
     bot.poll_once(boom)
     assert any("boom-error" in msg for msg in sent)
+
+
+def test_download_progress_collection_card_and_command(tmp_path):
+    torrents = [
+        {
+            "name": "Paused.Show.S01",
+            "state": "stoppedDL",
+            "progress": 0.25,
+            "size": 10 * 1024**3,
+            "completed": 2560 * 1024**2,
+            "dlspeed": 0,
+            "upspeed": 0,
+            "eta": 8640000,
+        },
+        {
+            "name": "Harry.Potter.S01E03 <2160p>",
+            "state": "downloading",
+            "progress": 0.642,
+            "size": 8 * 1024**3,
+            "completed": int(8 * 1024**3 * 0.642),
+            "dlspeed": 20 * 1024**2,
+            "upspeed": 1024**2,
+            "eta": 192,
+        },
+        {
+            "name": "Done.Old.Movie",
+            "state": "stalledUP",
+            "progress": 1.0,
+            "size": 5 * 1024**3,
+            "dlspeed": 0,
+            "upspeed": 512 * 1024,
+            "completion_on": 1700000100,
+        },
+        {
+            "name": "Done.New.Movie",
+            "state": "uploading",
+            "progress": 1.0,
+            "size": 15 * 1024**3,
+            "dlspeed": 0,
+            "upspeed": 2 * 1024**2,
+            "completion_on": 1700000900,
+        },
+    ]
+
+    downloading, recent, total_dl, total_up = collect_download_progress(torrents)
+    assert [t["name"] for t in downloading] == ["Harry.Potter.S01E03 <2160p>", "Paused.Show.S01"]
+    assert [t["name"] for t in recent] == ["Done.New.Movie", "Done.Old.Movie"]
+    assert total_dl == 20 * 1024**2
+    assert total_up == 3 * 1024**2 + 512 * 1024
+
+    card = render_progress_card(
+        downloading,
+        recent_completed=recent,
+        total_dl_speed=total_dl,
+        total_up_speed=total_up,
+        checked_at="23:15:00",
+        edit_in_place=True,
+    )
+    assert card.html is True
+    assert card.edit_in_place is True
+    assert "正在下载（2 个）" in card.text
+    assert "Harry.Potter.S01E03 &lt;2160p&gt;" in card.text
+    assert "██████░░░░ 64.2%" in card.text
+    assert "20.0 MB/s" in card.text
+    assert "3分12秒" in card.text
+    assert "已停止" in card.text
+    assert "23:15:00" in card.text
+    assert any(cb == "act:progress_refresh" for row in card.buttons for _, cb in row)
+
+    empty_card = render_progress_card([], recent_completed=recent, total_dl_speed=0, total_up_speed=1024**2)
+    assert "当前没有正在下载的任务" in empty_card.text
+    assert "Done.New.Movie" in empty_card.text
+
+    # 命令路由 /progress /p /downloading
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("telegram:\n  allowed_user_ids: [1]\n", encoding="utf-8")
+    store = ConfigStore(cfg_path)
+    called = []
+    actions = CommandActions(
+        status=lambda: "ok",
+        checkin=lambda _s: "ok",
+        link=lambda _g: "ok",
+        reseed=lambda _g: "ok",
+        reload=lambda: "ok",
+        update=lambda: "ok",
+        configure=lambda _t: "ok",
+        progress=lambda: (called.append("p"), "PROGRESS_OK")[1],
+    )
+    assert execute("/progress", 1, store, actions) == "PROGRESS_OK"
+    assert execute("/p", 1, store, actions) == "PROGRESS_OK"
+    assert execute("/downloading", 1, store, actions) == "PROGRESS_OK"
+    assert len(called) == 3

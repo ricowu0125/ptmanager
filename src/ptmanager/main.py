@@ -22,7 +22,9 @@ from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
 from ptmanager.search import SearchService
 from ptmanager.service import run_service
+from ptmanager.textutil import human_bytes
 from ptmanager.tmdb import TmdbClient
+from ptmanager.ui import collect_download_progress
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     dl_cmd.add_argument("indices", nargs="*", type=int, help="搜索结果编号（可多个）")
     dl_cmd.add_argument("--site", help="直接下载时的站点 id")
     dl_cmd.add_argument("--id", dest="torrent_id", help="直接下载时的种子 ID")
+    commands.add_parser("progress", help="查看 qBittorrent 正在下载的任务进度")
     args = parser.parse_args(argv)
     config_path = Path(args.config).expanduser()
 
@@ -93,6 +96,8 @@ def main(argv: list[str] | None = None) -> int:
                 "download",
                 lambda: _download(config, db, args.indices, site_id=args.site, torrent_id=args.torrent_id),
             )
+        elif args.cmd == "progress":
+            results = _progress(config)
         else:
             parser.error(f"未知命令 {args.cmd}")
             return 2
@@ -237,6 +242,28 @@ def _download(
             return service.download_by_indices(qb, indices)
     except QbError as exc:
         return [StepResult("error", str(exc))]
+
+
+def _progress(config: AppConfig) -> list[StepResult]:
+    try:
+        with open_qb(config, timeout=8) as qb:
+            torrents = qb.torrents()
+    except QbError as exc:
+        return [StepResult("error", str(exc))]
+    downloading, _recent, total_dl, total_up = collect_download_progress(torrents)
+    if not downloading:
+        return [StepResult("info", f"当前没有正在下载的任务（总上传 {human_bytes(total_up)}/s）")]
+    results = [
+        StepResult(
+            "info",
+            f"正在下载 {len(downloading)} 个任务（总下载 {human_bytes(total_dl)}/s，总上传 {human_bytes(total_up)}/s）",
+        )
+    ]
+    for item in downloading:
+        pct = float(item.get("progress") or 0.0) * 100
+        speed = human_bytes(max(0, int(item.get("dlspeed") or 0)))
+        results.append(StepResult("ok", f"《{item.get('name')}》 {pct:.1f}% ({speed}/s, {item.get('state')})"))
+    return results
 
 
 def _load_dotenv(config_path: Path) -> None:

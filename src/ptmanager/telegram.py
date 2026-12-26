@@ -34,6 +34,7 @@ ReplyPayload = str | BotReply
 
 BOT_COMMANDS = [
     {"command": "status", "description": "查看 qB、签到和辅种状态"},
+    {"command": "progress", "description": "查看正在下载的任务进度与速度"},
     {"command": "search", "description": "搜索 PT 种子（/search 关键词，/search go 自动下）"},
     {"command": "dl", "description": "下载搜索结果并推送给 qB（如 /dl 1）"},
     {"command": "checkin", "description": "立即签到（可加站点 id）"},

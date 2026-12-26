@@ -39,6 +39,7 @@ json 字段：
   - "search"：搜索 PT 站点种子并返回候选列表（用户说「搜一下/找一下某某电影/剧集」时使用，必填 action_query，可选 action_site）
   - "download"：从最近搜索结果中按编号下载种子并推送给 qBittorrent（用户说「下载第 1 个」「下 2 和 3」时填 action_indices 整数数组；若用户给了站点和种子 ID，填 action_site 和 action_torrent_id）
   - "search_download"：用户明确要求**搜索并直接自动下载推送给 qB**（如「搜一下哈利波特 S01E03 直接下到 qb」「帮我找沙丘2 2160p 并下载」；必填 action_query，可选 action_site）
+  - "progress"：查询 qBittorrent 当前正在下载的任务进度、下载速度和剩余时间（如「看看下载进度」「正在下什么」「下完了吗」）
   - "status"：查看当前运行状态 / qB / 签到与辅种状态
   - "checkin"：立即执行站点签到（若指定某站，把站点 id 或名称放进 action_site）
   - "link_preview"：预览硬链接；"link_go"：执行硬链接并辅种
