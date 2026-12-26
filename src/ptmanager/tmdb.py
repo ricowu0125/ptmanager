@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from ptmanager.naming import has_cjk, looks_like_tv, parse_release
+from ptmanager.naming import has_cjk, looks_like_tv, search_queries
 
 
 class TmdbError(RuntimeError):
@@ -45,19 +45,22 @@ class TmdbClient:
     def identify(self, release_name: str, file_names: list[str]) -> Identity:
         if not self.api_key:
             raise TmdbError("还没有 TMDB API Key。用 /set tmdb_key 填写")
-        query, year = parse_release(release_name)
-        if not query:
+        queries, year = search_queries(release_name)
+        if not queries:
             raise TmdbError("无法从任务名提取片名")
-        prefer_tv = looks_like_tv(file_names)
+        prefer_tv = looks_like_tv(file_names, release_name)
         order = ("tv", "movie") if prefer_tv else ("movie", "tv")
         best: tuple[int, Identity] | None = None
-        for kind in order:
-            for item in self._search(kind, query, year):
-                score, identity = _score(item, kind, year, prefer_tv, self.language)
-                if best is None or score > best[0]:
-                    best = (score, identity)
+        for query in queries:
+            for kind in order:
+                for item in self._search(kind, query, year):
+                    score, identity = _score(item, kind, year, prefer_tv, self.language)
+                    if best is None or score > best[0]:
+                        best = (score, identity)
+            if best is not None and best[0] >= 50:
+                break
         if best is None or best[0] < 50:
-            raise TmdbError(f"TMDB 没有可靠结果：{query}")
+            raise TmdbError(f"TMDB 没有可靠结果：{queries[0]}")
         return best[1]
 
     def _search(self, kind: str, query: str, year: int | None) -> list[dict]:

@@ -28,11 +28,14 @@ _JUNK = re.compile(
 )
 _EPISODE = re.compile(r"(?i)[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})")
 _X_EPISODE = re.compile(r"(?<!\d)(\d{1,2})[xX](\d{2})(?!\d)")
+_SEASON_ONLY = re.compile(r"(?i)\b[Ss]\d{1,2}(?:-[Ss]?\d{1,2})?\b")
 _CN_SEASON = re.compile(r"第\s*(\d{1,2})\s*季")
+_CN_SEASON_WORDS = re.compile(r"第\s*[一二三四五六七八九十百零\d]+\s*季")
 _CN_EPISODE = re.compile(r"第\s*(\d{1,3})\s*[集话]")
 _EN_SEASON = re.compile(r"(?i)Season\s*(\d{1,2})")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
 _INVALID = re.compile(r'[<>:"/\\|?*\x00]')
+_BDMV_DIRS = {"bdmv", "certificate"}
 
 
 @dataclass(frozen=True)
@@ -54,12 +57,41 @@ def parse_release(name: str) -> tuple[str, int | None]:
     head = text[: match.start()] if match else text
     head = _EPISODE.sub(" ", head)
     head = _X_EPISODE.sub(" ", head)
-    head = _CN_SEASON.sub(" ", head)
+    head = _SEASON_ONLY.sub(" ", head)
+    head = _CN_SEASON_WORDS.sub(" ", head)
     head = _CN_EPISODE.sub(" ", head)
     head = _EN_SEASON.sub(" ", head)
     head = _JUNK.sub(" ", head)
     head = re.sub(r"\s+", " ", head).strip(" -")
     return head or text, year
+
+
+def search_queries(name: str) -> tuple[list[str], int | None]:
+    primary, year = parse_release(name)
+    candidates: list[str] = []
+
+    def add(value: str) -> None:
+        cleaned = re.sub(r"\s+", " ", value).strip(" -")
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+
+    add(primary)
+    if has_cjk(primary) and re.search(r"[A-Za-z]", primary):
+        cjk_part = re.sub(r"[A-Za-z]+", " ", primary)
+        cjk_part = re.sub(r"\s+", " ", cjk_part).strip(" -")
+        en_part = re.sub(r"[\u4e00-\u9fff·：:，,]+", " ", primary)
+        en_part = re.sub(r"\s+", " ", en_part).strip(" -")
+        if has_cjk(cjk_part):
+            add(cjk_part)
+            stripped_num = re.sub(r"\s*\d+$", "", cjk_part).strip()
+            if has_cjk(stripped_num):
+                add(stripped_num)
+        if re.search(r"[A-Za-z]{2,}", en_part):
+            add(en_part)
+            trimmed_en = re.sub(r"^\d+\s+", "", en_part).strip()
+            if re.search(r"[A-Za-z]{2,}", trimmed_en):
+                add(trimmed_en)
+    return candidates, year
 
 
 def parse_episode(rel: str) -> tuple[int, int] | None:
@@ -90,8 +122,20 @@ def sanitize_name(name: str) -> str:
     return cleaned or "未命名"
 
 
-def looks_like_tv(paths: list[str]) -> bool:
-    return any(parse_episode(path) for path in paths)
+def looks_like_tv(paths: list[str], release_name: str = "") -> bool:
+    if any(parse_episode(path) for path in paths):
+        return True
+    if release_name and (
+        _SEASON_ONLY.search(release_name)
+        or _CN_SEASON_WORDS.search(release_name)
+        or _EN_SEASON.search(release_name)
+    ):
+        return True
+    return False
+
+
+def is_bdmv(rels: list[str]) -> bool:
+    return any("bdmv" in {part.lower() for part in Path(rel).parts} for rel in rels)
 
 
 def plan_layout(
@@ -105,12 +149,29 @@ def plan_layout(
     """files 是 (本地路径, 原始相对路径)。返回链接计划，或一条失败原因。"""
     show = sanitize_name(title)
     folder = root / folder_name(show, year)
+    if is_bdmv([rel for _, rel in files]):
+        return _plan_bdmv(folder, files)
     videos = [(src, rel) for src, rel in files if Path(rel).suffix.lower() in VIDEO_SUFFIXES]
     if not videos:
         return "没有可硬链接的视频文件"
     if kind == "tv":
         return _plan_tv(folder, show, videos, files)
     return _plan_movie(folder, videos, files)
+
+
+def _plan_bdmv(folder: Path, files: list[tuple[Path, str]]) -> list[PlannedLink] | str:
+    links: list[PlannedLink] = []
+    for src, rel in files:
+        parts = Path(rel).parts
+        lowered = [part.lower() for part in parts]
+        anchor = next((idx for idx, part in enumerate(lowered) if part in _BDMV_DIRS), None)
+        if anchor is None:
+            continue
+        subparts = parts[anchor:]
+        links.append(PlannedLink(src, folder.joinpath(*subparts)))
+    if not links:
+        return "原盘目录缺少 BDMV 文件"
+    return links
 
 
 def _plan_movie(

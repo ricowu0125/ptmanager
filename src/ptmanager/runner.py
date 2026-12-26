@@ -40,8 +40,8 @@ class Runner:
                 log.exception("%s 失败", kind)
                 results = [StepResult("error", f"任务失败：{exc}")]
             stamp = now_text(self.tz_name)
+            self.db.add_events([(kind, item.level, item.message, stamp) for item in results])
             for item in results:
-                self.db.add_event(kind, item.level, item.message, stamp)
                 log.info("%s %s %s", kind, item.level, item.message)
             return results
         finally:

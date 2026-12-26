@@ -87,10 +87,16 @@ class Database:
         return [dict(row) for row in rows]
 
     def add_event(self, kind: str, level: str, message: str, created_at: str) -> None:
+        self.add_events([(kind, level, message, created_at)])
+
+    def add_events(self, rows: list[tuple[str, str, str, str]]) -> None:
+        if not rows:
+            return
+
         def op() -> None:
-            self.conn.execute(
+            self.conn.executemany(
                 "INSERT INTO events(kind, level, message, created_at) VALUES (?, ?, ?, ?)",
-                (kind, level, message, created_at),
+                rows,
             )
             self.conn.execute(
                 """

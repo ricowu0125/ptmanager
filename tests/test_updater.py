@@ -159,3 +159,62 @@ def test_git_proxy_only_applied_to_http_remotes():
         update=UpdateConfig(repository="file:///tmp/repo"),
     )
     assert _uses_http_remote(cfg_file, ("fetch", "--prune", "origin", "main")) is False
+
+
+def test_github_https_updater_downloads_tarball_and_tracks_revision(tmp_path):
+    import io
+    import tarfile
+    import httpx
+    from ptmanager.updater import current_revision, current_subject
+
+    def make_tar(version_text: str, pyproject: str = "[project]\nname='pt'\n") -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for rel, body in (
+                ("repo-main/src/ptmanager/__init__.py", f'__version__ = "{version_text}"\n'),
+                ("repo-main/pyproject.toml", pyproject),
+            ):
+                raw = body.encode("utf-8")
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(raw)
+                tf.addfile(info, io.BytesIO(raw))
+        return buf.getvalue()
+
+    state = {"sha": "1111111111111111111111111111111111111111", "msg": "first release", "tar": make_tar("0.1.0")}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "api.github.com" in str(request.url):
+            return httpx.Response(200, json={"sha": state["sha"], "commit": {"message": state["msg"]}})
+        if "codeload.github.com" in str(request.url):
+            return httpx.Response(200, content=state["tar"])
+        return httpx.Response(404)
+
+    checkout = tmp_path / "opt-pt"
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        update=UpdateConfig(
+            enabled=True,
+            repository="https://github.com/ricowu0125/ptmanager.git",
+            branch="main",
+            checkout=str(checkout),
+        ),
+    )
+    installed = []
+    updater = Updater(config, install=lambda root: installed.append(root), transport=httpx.MockTransport(handler))
+
+    res1 = updater.run()
+    assert res1.restart is True
+    assert current_revision(checkout) == "1111111"
+    assert current_subject(checkout) == "first release"
+    assert '0.1.0' in (checkout / "src" / "ptmanager" / "__init__.py").read_text(encoding="utf-8")
+    assert installed == []
+
+    # 模拟下一次有新 commit 且改动了 pyproject.toml
+    state["sha"] = "2222222222222222222222222222222222222222"
+    state["msg"] = "second release"
+    state["tar"] = make_tar("0.2.0", "[project]\nname='pt'\nversion='0.2.0'\n")
+    res2 = updater.run()
+    assert res2.restart is True
+    assert "1111111 → 2222222" in res2.message
+    assert current_revision(checkout) == "2222222"
+    assert len(installed) == 1

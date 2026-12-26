@@ -14,7 +14,7 @@ from ptmanager.models import (
     RESEED_TAG,
     StepResult,
 )
-from ptmanager.naming import VIDEO_SUFFIXES, plan_layout
+from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, is_bdmv, plan_layout
 from ptmanager.paths import map_save_path, split_rel, split_tags
 from ptmanager.tmdb import Identity, TmdbError
 
@@ -122,6 +122,7 @@ class LibraryService:
         if identity.fallback:
             messages.append(StepResult("warn", f"《{name}》没有中文名，目录使用「{identity.title}」"))
         failed = False
+        created_items: list[Path] = []
         for item in layout:
             try:
                 status = place_link(item.src, item.dest, root, dry_run=dry_run)
@@ -130,8 +131,16 @@ class LibraryService:
                 messages.append(StepResult("error", f"《{name}》{exc}"))
                 break
             if status in {"created", "would_create"}:
-                verb = "将硬链接" if dry_run else "硬链接"
-                messages.append(StepResult("ok", f"{verb}《{identity.title}》：{item.dest.name}"))
+                created_items.append(item.dest)
+        if created_items:
+            verb = "将硬链接" if dry_run else "硬链接"
+            if len(created_items) <= 12:
+                for dest in created_items:
+                    messages.append(StepResult("ok", f"{verb}《{identity.title}》：{dest.name}"))
+            else:
+                messages.append(
+                    StepResult("ok", f"{verb}《{identity.title}》：共 {len(created_items)} 个文件（含原盘/多集）")
+                )
         if failed:
             self._mark(qb, infohash, ok=False, dry_run=dry_run)
             return "files", messages
@@ -153,6 +162,8 @@ class LibraryService:
             remote_files = qb.files(infohash)
         except Exception as exc:
             return f"读取文件列表失败：{exc}"
+        raw_rels = [str(item.get("name") or "") for item in remote_files]
+        bdmv_disc = is_bdmv(raw_rels)
         prepared: list[tuple[Path, str, int]] = []
         for item in remote_files:
             rel_text = str(item.get("name") or "")
@@ -162,20 +173,22 @@ class LibraryService:
             rel = "/".join(parts)
             if _excluded(rel, self.config.hardlink.exclude):
                 continue
-            if Path(rel).suffix.lower() not in VIDEO_SUFFIXES and Path(rel).suffix.lower() not in {".srt", ".ass", ".ssa", ".sub", ".sup", ".idx"}:
+            suffix = Path(rel).suffix.lower()
+            in_bdmv = bdmv_disc and any(p.lower() in {"bdmv", "certificate"} for p in parts)
+            if not in_bdmv and suffix not in VIDEO_SUFFIXES and suffix not in SUBTITLE_SUFFIXES:
                 continue
             if float(item.get("progress") or 0) < 0.999:
-                if Path(rel).suffix.lower() in VIDEO_SUFFIXES:
+                if suffix in VIDEO_SUFFIXES or in_bdmv:
                     return f"文件还没下完：{rel}"
                 continue
             src = Path(save_path, *parts)
             size = int(item.get("size") or 0)
             if not src.is_file():
-                if Path(rel).suffix.lower() in VIDEO_SUFFIXES:
+                if suffix in VIDEO_SUFFIXES or in_bdmv:
                     return f"本地文件不存在：{src}"
                 continue
             if size and src.stat().st_size != size:
-                if Path(rel).suffix.lower() in VIDEO_SUFFIXES:
+                if suffix in VIDEO_SUFFIXES or in_bdmv:
                     return f"本地文件大小不一致：{src}"
                 continue
             prepared.append((src, rel, size))
