@@ -100,7 +100,8 @@ class TelegramBot:
                 allowed,
                 cmd_tag,
             )
-            if not is_cmd and allowed:
+            slow_cmd = is_cmd and cmd_tag.split("@", 1)[0].lower() in {"/update", "/checkin", "/link", "/tidy", "/reseed"}
+            if allowed and (not is_cmd or slow_cmd):
                 self._send_typing(config, chat_id)
             reply = on_text(user_id, text)
             if reply:

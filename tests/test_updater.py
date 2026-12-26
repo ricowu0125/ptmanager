@@ -140,3 +140,22 @@ def test_first_clone_of_package_checkout_triggers_hot_switch(tmp_path):
     assert result.restart is True
     assert "热部署" in result.message
     assert (checkout / "src" / "ptmanager" / "__init__.py").is_file()
+
+
+def test_git_proxy_only_applied_to_http_remotes():
+    from ptmanager.config import TelegramConfig
+    from ptmanager.updater import _git_proxy, _uses_http_remote
+
+    cfg_https = AppConfig(
+        telegram=TelegramConfig(proxy="http://192.168.1.4:1082"),
+        update=UpdateConfig(repository="https://github.com/ricowu0125/ptmanager.git"),
+    )
+    assert _git_proxy(cfg_https) == "http://192.168.1.4:1082"
+    assert _uses_http_remote(cfg_https, ("fetch", "--prune", "origin", "main")) is True
+    assert _uses_http_remote(cfg_https, ("rev-parse", "HEAD")) is False
+
+    cfg_file = AppConfig(
+        telegram=TelegramConfig(proxy="http://192.168.1.4:1082"),
+        update=UpdateConfig(repository="file:///tmp/repo"),
+    )
+    assert _uses_http_remote(cfg_file, ("fetch", "--prune", "origin", "main")) is False

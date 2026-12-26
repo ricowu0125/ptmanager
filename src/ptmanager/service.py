@@ -30,7 +30,7 @@ from ptmanager.store import ConfigStore, describe_config
 from ptmanager.telegram import TelegramBot
 from ptmanager.timeutil import today_text
 from ptmanager.tmdb import TmdbClient
-from ptmanager.updater import UpdateResult, Updater, current_revision, pythonpath_for, restart_process
+from ptmanager.updater import UpdateResult, Updater, current_revision, current_subject, pythonpath_for, restart_process
 
 log = logging.getLogger("ptmanager")
 
@@ -199,7 +199,10 @@ def run_service(config_path: Path) -> None:
         return "配置文件没有变化"
 
     def manual_update() -> str:
-        result = Updater(store.get()).run(manual=True)
+        current = store.get()
+        branch = current.update.branch or "当前分支"
+        notifier.send(f"正在检查 Git 更新（分支 {branch}），请稍候...")
+        result = Updater(current).run(manual=True)
         if result.restart:
             _arm_restart(store, db, notifier, restart_requested, result)
         return result.message
@@ -327,7 +330,9 @@ def run_service(config_path: Path) -> None:
         commands_registered = bot.register_commands()
     if restarted_root:
         rev = current_revision(restarted_root)
-        suffix = f"（{rev}）" if rev else ""
+        subj = current_subject(restarted_root)
+        detail = f"{rev}：{subj}" if rev and subj else rev
+        suffix = f"（{detail}）" if detail else ""
         notifier.send(f"热更新完成{suffix}，未重启 Docker")
     last_revision = store.revision
     log.info("已启动。在 Telegram 里给机器人发 /help")

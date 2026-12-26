@@ -114,17 +114,18 @@ class Updater:
                 running_from(root),
             )
             if local == remote:
+                subject = self._git(root, "log", "-1", "--pretty=%s").stdout.strip()
                 if pythonpath_for(root) and not running_from(root):
                     if freshly_cloned and _deps_differ_from_image(root):
                         self._install(root)
-                    subject = self._git(root, "log", "-1", "--pretty=%s").stdout.strip()
                     return UpdateResult(
                         "ok",
-                        f"已切换到仓库代码 {remote[:7]}：{subject}。正在热部署（无需重启 Docker）",
+                        f"已切换到仓库代码 {remote[:7]}：{subject}。正在原地热部署（无需重启 Docker）",
                         restart=True,
                         root=str(root),
                     )
-                return UpdateResult("info", f"已经是最新版本 {local[:7]}", root=str(root))
+                detail = f"（{subject}）" if subject else ""
+                return UpdateResult("info", f"已经是最新版本 {local[:7]}{detail}，无需更新", root=str(root))
             if not self._is_ancestor(root, local, remote):
                 if self._is_ancestor(root, remote, local):
                     raise UpdateError(f"本地提交比远程新（{local[:7]}），已跳过自动更新")
@@ -138,9 +139,10 @@ class Updater:
                     self._git(root, "reset", "--hard", local)
                     raise
             subject = self._git(root, "log", "-1", "--pretty=%s").stdout.strip()
+            log.info("已拉取更新 %s -> %s (%d files): %s", local[:7], remote[:7], len(changed), subject)
             return UpdateResult(
                 "ok",
-                f"已更新到 {remote[:7]}：{subject}。正在热部署（无需重启 Docker）",
+                f"已更新 {local[:7]} → {remote[:7]}（改动 {len(changed)} 个文件）：{subject}\n正在原地热部署（无需重启 Docker）...",
                 restart=True,
                 root=str(root),
             )
@@ -216,6 +218,9 @@ class Updater:
 
     def _git(self, root: Path, *args: str, check: bool = True, cwd_only: bool = False) -> subprocess.CompletedProcess[str]:
         command = ["git", "-c", f"safe.directory={root}"]
+        proxy = _git_proxy(self.config)
+        if proxy and _uses_http_remote(self.config, args):
+            command.extend(["-c", f"http.proxy={proxy}"])
         token = self.config.update.token
         if token:
             command.extend(["-c", f"http.extraHeader=AUTHORIZATION: bearer {token}"])
@@ -229,7 +234,7 @@ class Updater:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=45,
                 env=_git_env(),
             )
         except FileNotFoundError:
@@ -253,6 +258,34 @@ def current_revision(root: Path) -> str:
     except OSError:
         return ""
     return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def current_subject(root: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-c", f"safe.directory={root}", "-C", str(root), "log", "-1", "--pretty=%s"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=_git_env(),
+        )
+    except OSError:
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _git_proxy(config: AppConfig) -> str:
+    return (config.http.proxy or config.telegram.proxy or "").strip()
+
+
+def _uses_http_remote(config: AppConfig, args: tuple[str, ...]) -> bool:
+    if not args or args[0] not in {"fetch", "clone", "pull", "ls-remote"}:
+        return False
+    repo = config.update.repository or os.environ.get("PT_REPOSITORY", "").strip()
+    if repo:
+        return repo.startswith(("http://", "https://"))
+    return True
 
 
 def _deps_differ_from_image(root: Path) -> bool:
@@ -286,6 +319,8 @@ def _git_env() -> dict[str, str]:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "Never"
+    env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+    env.setdefault("GIT_HTTP_LOW_SPEED_TIME", "20")
     return env
 
 
