@@ -707,7 +707,8 @@ def _update_job(
         return
     result = Updater(store.get()).run()
     if result.restart:
-        notifier.send(result.message)
+        # 后台自动更新只记录日志，等原地切换完成后由新进程统一发一条「热更新完成」卡片，避免连续刷两条消息
+        log.info("后台定时更新已拉取新版本，准备原地热切换：%s", result.message)
         _arm_restart(store, db, notifier, restart_requested, result)
     elif result.level in {"warn", "error"}:
         if result.transient:
