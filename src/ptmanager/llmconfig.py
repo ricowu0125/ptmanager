@@ -1,0 +1,703 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import httpx
+import yaml
+from apscheduler.triggers.cron import CronTrigger
+
+from ptmanager.config import AppConfig, UpdateConfig, clean_cookie
+from ptmanager.store import ConfigStore, describe_config
+
+
+class LlmError(RuntimeError):
+    pass
+
+
+_SYSTEM = """你是 PT 管理工具的配置拆分助手。用户会发来一句话或一大段混合配置（可能包含多个 PT 站点和各自的超长 Cookie、qBittorrent 地址/账号/密码、下载位置、qB 路径前缀、硬链接位置、辅种镜像目录、TMDB Key、代理、签到时间等）。
+请你把用户提供的所有配置完整拆分并整理成一个 json 对象，且只返回 json 对象，不要使用 Markdown。
+规则：
+1. 绝对不要编造没有出现的 Cookie、密码、Key 或 Token；也不要截断、改写用户给的 Cookie，只需去掉开头可能附带的 "Cookie:" 标签。
+2. reply 里写一句简短中文反馈；信息确实缺少关键项（例如新增站点但没给网址）时在 reply 里追问，并且不要在 reply 中重复任何 Cookie、密码、Key 或 Token。
+3. 没提到的字符串字段用空字符串 ""；没提到的布尔开关不要写或用 null。
+4. 不能修改 Telegram 机器人 token。
+5. 如果用户一次性给了多个站点（无论按行、按段落、表格、YAML 还是口语描述），全部拆进 sites 数组。
+6. sites 每项的 id 只能用小写英文字母、数字、下划线或连字符（如 mteam、hdsky）；若无法确定 id 但有 url，就把 id 留空字符串，程序会自动按域名生成。若只是更新已有站点的 Cookie/开关，可填对应的 id 或与当前配置一致的站点 name。
+
+json 字段：
+- reply：给用户的一句中文
+- qb_url、qb_username、qb_password：qBittorrent 地址、用户名、密码
+- download_path：本机/容器里的下载目录（如 /volume1/downloads）
+- qb_prefix：qBittorrent 里看到的下载路径前缀（如 /downloads；若用户只给了一个下载目录且未说明不同前缀，放进 download_path 即可）
+- hardlink_path：硬链接媒体库根目录（如 /volume1/media）
+- mirror_root：辅种硬链接镜像目录（可选）
+- watch_dir：辅种种子监控目录（可选）
+- tmdb_key、llm_key：TMDB API Key、DeepSeek API Key
+- http_proxy、telegram_proxy：通用代理、Telegram/TMDB 代理
+- language：目录语言（zh 或 en）
+- checkin_cron：5 段 cron 签到时间
+- update_repository、update_branch、update_token：Git 更新仓库、分支、Token
+- reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans：可选布尔开关
+- sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、search（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。
+
+示例：{"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
+当前配置如下（所有密钥仅标明是否已填写）：
+"""
+
+_LANG = {
+    "zh": "zh",
+    "en": "en",
+    "中文": "zh",
+    "英文": "en",
+    "chinese": "zh",
+    "english": "en",
+}
+
+_FIELDS = {
+    "qb_url": ("qbittorrent", "url"),
+    "qb_username": ("qbittorrent", "username"),
+    "qb_password": ("qbittorrent", "password"),
+    "qb_prefix": ("paths", "qb_prefix"),
+    "download_path": ("paths", "local_prefix"),
+    "hardlink_path": ("hardlink", "root"),
+    "mirror_root": ("reseed", "mirror_root"),
+    "watch_dir": ("reseed", "watch_dir"),
+    "tmdb_key": ("tmdb", "api_key"),
+    "llm_key": ("llm", "api_key"),
+    "http_proxy": ("http", "proxy"),
+    "telegram_proxy": ("telegram", "proxy"),
+    "language": ("library", "language"),
+    "checkin_cron": ("scheduler", "checkin_cron"),
+    "update_repository": ("update", "repository"),
+    "update_branch": ("update", "branch"),
+    "update_token": ("update", "token"),
+}
+
+_BOOL_FIELDS = {
+    "reseed_enabled": ("reseed", "enabled"),
+    "update_enabled": ("update", "enabled"),
+    "enforce_subfolder": ("qbittorrent", "enforce_subfolder"),
+    "tidy_orphans": ("qbittorrent", "tidy_orphans"),
+}
+
+_SECRET_FIELDS = {"qb_password", "tmdb_key", "llm_key", "update_token"}
+
+
+class LlmClient:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        proxy: str = "",
+        timeout: float = 90,
+        transport: httpx.BaseTransport | None = None,
+    ):
+        self.model = model
+        self._client = httpx.Client(
+            base_url=base_url.rstrip("/"),
+            timeout=timeout,
+            proxy=proxy or None,
+            trust_env=False,
+            transport=transport,
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def complete_json(self, system: str, user: str) -> dict:
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "response_format": {"type": "json_object"},
+            "max_tokens": 8192,
+            "thinking": {"type": "disabled"},
+            "stream": False,
+        }
+        try:
+            response = self._client.post("/chat/completions", json=payload)
+        except httpx.HTTPError as exc:
+            raise LlmError(f"无法连接模型：{exc}") from exc
+        if response.status_code in {401, 403}:
+            raise LlmError("模型 Key 无效")
+        if response.status_code >= 400:
+            raise LlmError(f"模型没有响应（HTTP {response.status_code}）")
+        try:
+            body = response.json()
+        except json.JSONDecodeError as exc:
+            raise LlmError("模型没有返回配置") from exc
+        if not isinstance(body, dict):
+            raise LlmError("模型没有返回配置")
+        return parse_model_json(_output_text(body))
+
+
+def configure(
+    store: ConfigStore,
+    text: str,
+    *,
+    client: LlmClient | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> str:
+    """让模型解析一段配置，校验通过后写入。失败时不改文件。"""
+    data, error = _ask(store, text, client=client, transport=transport)
+    if error or data is None:
+        return error or "没有识别出要改的配置。"
+    secrets = _known_secrets(store.get(), data)
+    note = "机器人 Token 不能在对话里修改。" if _token_mentioned(data) else ""
+    reply = redact(_text(data.get("reply")), secrets)
+    try:
+        changed = apply_config_patch(store, data)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        return "没有写入：" + redact(str(exc), secrets)
+    parts = [part for part in (reply, note) if part]
+    if changed is None:
+        if parts:
+            return "\n".join(parts)
+        return "没有识别出要改的配置。可以直接把 qB 地址、下载位置、硬链接位置和各站点 Cookie 整段发给我。"
+    if not changed:
+        if parts:
+            return "\n".join(parts)
+        return "这些配置已经是这样了。"
+    parts.append("已保存：\n" + "\n".join(redact(line, secrets) for line in changed))
+    return "\n".join(parts)
+
+
+def apply_config_patch(store: ConfigStore, patch: dict) -> list[str] | None:
+    """返回变更说明。什么都没提到时返回 None，提到了但值相同返回空列表。"""
+    fields = _normalize_fields(patch)
+    bools = _normalize_bools(patch)
+    sites = _normalize_sites(patch.get("sites"))
+    if not fields and not bools and not sites:
+        return None
+    before = store.get()
+
+    def mutate(raw: dict) -> None:
+        _write_fields(raw, fields)
+        _write_bools(raw, bools)
+        _write_sites(raw, sites)
+
+    store.edit(mutate)
+    return _diff(before, store.get(), _patch_secrets(patch))
+
+
+def parse_model_json(text: str) -> dict:
+    cleaned = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*)```", cleaned, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        cleaned = fenced.group(1).strip()
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start < 0 or end <= start:
+            raise LlmError("模型返回的不是 JSON")
+        try:
+            data = json.loads(cleaned[start : end + 1])
+        except json.JSONDecodeError as exc:
+            raise LlmError("模型返回的不是 JSON") from exc
+    if not isinstance(data, dict):
+        raise LlmError("模型返回的不是配置对象")
+    return data
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    for secret in sorted({item for item in secrets if len(item) >= 4}, key=len, reverse=True):
+        text = text.replace(secret, "已填写")
+    return text
+
+
+def client_for(config: AppConfig, transport: httpx.BaseTransport | None = None) -> LlmClient:
+    key = config.llm.api_key or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        raise LlmError("还没有模型 Key。在配置里填 llm.api_key，或设置环境变量 DEEPSEEK_API_KEY。")
+    return LlmClient(
+        base_url=config.llm.base_url,
+        api_key=key,
+        model=config.llm.model,
+        proxy=config.llm.proxy or config.http.proxy,
+        transport=transport,
+    )
+
+
+def _ask(
+    store: ConfigStore,
+    text: str,
+    *,
+    client: LlmClient | None,
+    transport: httpx.BaseTransport | None,
+) -> tuple[dict | None, str]:
+    owned = client is None
+    active = client
+    try:
+        if active is None:
+            active = client_for(store.get(), transport)
+        return active.complete_json(_SYSTEM + describe_config(store.get()), text), ""
+    except LlmError as exc:
+        return None, str(exc)
+    finally:
+        if owned and active is not None:
+            active.close()
+
+
+def _output_text(body: dict) -> str:
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise LlmError("模型没有返回配置")
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        raise LlmError("模型输出被截断，可以分两次发送站点配置")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise LlmError("模型没有返回配置")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise LlmError("模型没有返回配置")
+    return content
+
+
+def _normalize_fields(patch: dict) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for key in _FIELDS:
+        value = _text(patch.get(key))
+        if not value:
+            continue
+        if key in {"qb_password", "tmdb_key", "llm_key", "update_token", "qb_username"}:
+            value = value.replace("\n", "").replace("\r", "").strip()
+        if key == "qb_url":
+            value = _with_scheme(value, "http://")
+        elif key in {"http_proxy", "telegram_proxy"}:
+            value = _with_scheme(value, "http://")
+        elif key == "update_repository":
+            value = _repository(value)
+        elif key == "language":
+            value = _language(value)
+        elif key == "checkin_cron":
+            value = " ".join(value.split())
+        fields[key] = value
+    return fields
+
+
+def _normalize_bools(patch: dict) -> dict[str, bool]:
+    result: dict[str, bool] = {}
+    for key in _BOOL_FIELDS:
+        parsed = _optional_bool(patch.get(key))
+        if parsed is not None:
+            result[key] = parsed
+    return result
+
+
+def _normalize_sites(value: object) -> list[dict]:
+    if value is None or value == "" or value == []:
+        return []
+    if isinstance(value, dict):
+        value = [value]
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("站点需要是列表") from exc
+        if isinstance(value, dict):
+            value = [value]
+    if not isinstance(value, list):
+        raise ValueError("站点需要是列表")
+    sites: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("站点需要是对象")
+        url = _with_scheme(_text(item.get("url")), "https://")
+        site_id = _text(item.get("id"))
+        if site_id and not re.fullmatch(r"[A-Za-z0-9_-]+", site_id):
+            raise ValueError("站点 id 只允许字母、数字、下划线和连字符")
+        if not site_id and url:
+            site_id = _site_id_from_url(url)
+        if site_id:
+            site_id = site_id.lower()
+        remove = _optional_bool(item.get("remove"))
+        name = _text(item.get("name"))
+        cookie = clean_cookie(item.get("cookie"))
+        proxy = _with_scheme(_text(item.get("proxy")), "http://")
+        checkin = _optional_bool(item.get("checkin"))
+        search = _optional_bool(item.get("search"))
+        checkin_method = _text(item.get("checkin_method")).upper()
+        if checkin_method and checkin_method not in {"GET", "POST"}:
+            raise ValueError("签到 method 只支持 GET 或 POST")
+        checkin_path = _text(item.get("checkin_path"))
+        checkin_body = _optional_dict(item.get("checkin_body"))
+        has_payload = any(
+            (
+                url,
+                name,
+                cookie,
+                proxy,
+                checkin is not None,
+                search is not None,
+                checkin_method,
+                checkin_path,
+                checkin_body is not None,
+            )
+        )
+        if remove is not True and not has_payload:
+            continue
+        if not site_id and not name:
+            raise ValueError("新站点需要地址")
+        sites.append(
+            {
+                "id": site_id,
+                "name": name,
+                "url": url,
+                "cookie": cookie,
+                "proxy": proxy,
+                "checkin": checkin,
+                "search": search,
+                "checkin_method": checkin_method,
+                "checkin_path": checkin_path,
+                "checkin_body": checkin_body,
+                "remove": remove is True,
+            }
+        )
+    return sites
+
+
+def _write_fields(raw: dict, fields: dict[str, str]) -> None:
+    if "checkin_cron" in fields:
+        _check_cron(fields["checkin_cron"], _timezone(raw))
+    for key, value in fields.items():
+        section, name = _FIELDS[key]
+        block = raw.get(section)
+        if not isinstance(block, dict):
+            block = {}
+            raw[section] = block
+        block[name] = value
+
+
+def _write_bools(raw: dict, bools: dict[str, bool]) -> None:
+    for key, value in bools.items():
+        section, name = _BOOL_FIELDS[key]
+        block = raw.get(section)
+        if not isinstance(block, dict):
+            block = {}
+            raw[section] = block
+        block[name] = value
+
+
+def _write_sites(raw: dict, sites: list[dict]) -> None:
+    current = raw.get("sites")
+    if current is None:
+        current = []
+    elif not isinstance(current, list):
+        raise ValueError("sites 必须是列表")
+    raw["sites"] = current
+    for item in sites:
+        found = _match_site(current, item["id"], item["name"], item["url"])
+        if item["remove"]:
+            if found is None:
+                raise ValueError(f"没有这个站点：{item['id'] or item['name']}")
+            current.remove(found)
+            continue
+        if found is None:
+            if not item["url"] or not item["id"]:
+                raise ValueError("新站点需要地址")
+            checkin_block: dict[str, object] = {
+                "enabled": True if item["checkin"] is None else item["checkin"],
+                "method": item["checkin_method"] or "GET",
+                "path": item["checkin_path"] or "/attendance.php",
+            }
+            if item["checkin_body"]:
+                checkin_block["body"] = item["checkin_body"]
+            found = {
+                "id": item["id"],
+                "name": item["name"] or item["id"],
+                "type": "nexusphp",
+                "url": item["url"],
+                "cookie": item["cookie"],
+                "checkin": checkin_block,
+                "search": {
+                    "enabled": False if item["search"] is None else item["search"],
+                    "path": "/torrents.php",
+                    "download_path": "/download.php?id={id}",
+                },
+            }
+            if item["proxy"]:
+                found["proxy"] = item["proxy"]
+            current.append(found)
+            continue
+        if item["url"]:
+            found["url"] = item["url"]
+        if item["name"]:
+            found["name"] = item["name"]
+        if item["cookie"]:
+            found["cookie"] = item["cookie"]
+        if item["proxy"]:
+            found["proxy"] = item["proxy"]
+        if item["checkin"] is not None or item["checkin_method"] or item["checkin_path"] or item["checkin_body"] is not None:
+            block = found.get("checkin")
+            if not isinstance(block, dict):
+                block = {}
+                found["checkin"] = block
+            if item["checkin"] is not None:
+                block["enabled"] = item["checkin"]
+            if item["checkin_method"]:
+                block["method"] = item["checkin_method"]
+            if item["checkin_path"]:
+                block["path"] = item["checkin_path"]
+            if item["checkin_body"] is not None:
+                block["body"] = item["checkin_body"]
+        if item["search"] is not None:
+            block = found.get("search")
+            if not isinstance(block, dict):
+                block = {}
+                found["search"] = block
+            block["enabled"] = item["search"]
+    _prune_placeholder_example(current)
+
+
+def _prune_placeholder_example(sites: list) -> None:
+    has_real = any(
+        isinstance(item, dict)
+        and str(item.get("id", "")).lower() != "example"
+        and _host_of(str(item.get("url", ""))) not in {"", "example.com", "example.org"}
+        for item in sites
+    )
+    if not has_real:
+        return
+    sites[:] = [
+        item
+        for item in sites
+        if not (
+            isinstance(item, dict)
+            and str(item.get("id", "")).lower() == "example"
+            and _host_of(str(item.get("url", ""))) in {"example.com", "example.org"}
+            and not str(item.get("cookie", "")).strip()
+        )
+    ]
+
+
+def _diff(before: AppConfig, after: AppConfig, secrets: list[str]) -> list[str]:
+    lines: list[str] = []
+
+    def show(value: str) -> str:
+        return redact(value, secrets)
+
+    if before.qbittorrent.url != after.qbittorrent.url:
+        lines.append(f"qB 地址：{show(after.qbittorrent.url)}")
+    if before.qbittorrent.username != after.qbittorrent.username:
+        lines.append(f"qB 用户名：{show(after.qbittorrent.username) or '未设置'}")
+    if before.qbittorrent.password != after.qbittorrent.password:
+        lines.append("qB 密码：已填写" if after.qbittorrent.password else "qB 密码：未填写")
+    if before.qbittorrent.enforce_subfolder != after.qbittorrent.enforce_subfolder:
+        lines.append("下载自动套文件夹：" + ("开" if after.qbittorrent.enforce_subfolder else "关"))
+    if before.qbittorrent.tidy_orphans != after.qbittorrent.tidy_orphans:
+        lines.append("历史裸视频自动整理：" + ("开" if after.qbittorrent.tidy_orphans else "关"))
+    if before.paths.qb_prefix != after.paths.qb_prefix:
+        lines.append(f"qB 下载路径前缀：{show(after.paths.qb_prefix) or '未设置'}")
+    if before.paths.local_prefix != after.paths.local_prefix:
+        lines.append(f"本机下载路径：{show(after.paths.local_prefix) or '未设置'}")
+    if before.hardlink.root != after.hardlink.root:
+        lines.append(f"硬链接目录：{show(after.hardlink.root) or '未设置'}")
+    if before.reseed.enabled != after.reseed.enabled:
+        lines.append("辅种：" + ("开" if after.reseed.enabled else "关"))
+    if before.reseed.mirror_root != after.reseed.mirror_root:
+        lines.append(f"辅种镜像目录：{show(after.reseed.mirror_root) or '未设置'}")
+    if before.reseed.watch_dir != after.reseed.watch_dir:
+        lines.append(f"辅种监听目录：{show(after.reseed.watch_dir) or '未设置'}")
+    if before.tmdb.api_key != after.tmdb.api_key:
+        lines.append("TMDB Key：已填写" if after.tmdb.api_key else "TMDB Key：未填写")
+    if before.llm.api_key != after.llm.api_key:
+        lines.append("模型 Key：已填写" if after.llm.api_key else "模型 Key：未填写")
+    if before.http.proxy != after.http.proxy:
+        lines.append(f"HTTP 代理：{show(after.http.proxy) or '未设置'}")
+    if before.telegram.proxy != after.telegram.proxy:
+        lines.append(f"Telegram 代理：{show(after.telegram.proxy) or '未设置'}")
+    if before.library.language != after.library.language:
+        lines.append("目录语言：" + ("中文" if after.library.language == "zh" else "英文"))
+    if before.scheduler.checkin_cron != after.scheduler.checkin_cron:
+        lines.append(f"签到时间：{after.scheduler.checkin_cron}")
+    if before.update.enabled != after.update.enabled:
+        lines.append("自动更新：" + ("开" if after.update.enabled else "关"))
+    if before.update.repository != after.update.repository:
+        lines.append(f"更新仓库：{show(after.update.repository) or '未设置'}")
+    if before.update.branch != after.update.branch:
+        lines.append(f"更新分支：{show(after.update.branch) or '当前分支'}")
+    if before.update.token != after.update.token:
+        lines.append("更新 Token：已填写" if after.update.token else "更新 Token：未填写")
+    old = {site.id: site for site in before.sites}
+    new = {site.id: site for site in after.sites}
+    for site_id in old:
+        if site_id not in new:
+            lines.append(f"已移除站点 {site_id}")
+    for site_id, site in new.items():
+        prev = old.get(site_id)
+        if prev is None:
+            cookie = "Cookie 已填写" if site.cookie else "Cookie 未填写"
+            checkin = "开" if site.checkin.enabled else "关"
+            search = "开" if site.search.enabled else "关"
+            lines.append(f"站点 {site.id}（{site.name}）：{show(site.url)}，{cookie}，签到 {checkin}，搜索 {search}")
+            continue
+        bits: list[str] = []
+        if prev.url != site.url:
+            bits.append(f"地址 {show(site.url)}")
+        if prev.name != site.name:
+            bits.append(f"名称 {site.name}")
+        if prev.cookie != site.cookie:
+            bits.append("Cookie 已填写" if site.cookie else "Cookie 已清空")
+        if prev.proxy != site.proxy:
+            bits.append(f"代理 {show(site.proxy) or '未设置'}")
+        if prev.checkin.enabled != site.checkin.enabled:
+            bits.append("签到 " + ("开" if site.checkin.enabled else "关"))
+        if prev.checkin.method != site.checkin.method or prev.checkin.path != site.checkin.path:
+            bits.append(f"签到接口 {site.checkin.method} {site.checkin.path}")
+        if prev.search.enabled != site.search.enabled:
+            bits.append("搜索 " + ("开" if site.search.enabled else "关"))
+        if bits:
+            lines.append(f"站点 {site.id}：" + "，".join(bits))
+    return lines
+
+
+def _known_secrets(config: AppConfig, patch: dict) -> list[str]:
+    values = [
+        config.llm.api_key,
+        os.environ.get("DEEPSEEK_API_KEY", ""),
+        config.tmdb.api_key,
+        config.qbittorrent.password,
+        config.update.token,
+        config.telegram.token,
+    ]
+    values.extend(site.cookie for site in config.sites)
+    values.extend(_patch_secrets(patch))
+    return values
+
+
+def _patch_secrets(patch: dict) -> list[str]:
+    values = [_text(patch.get(key)) for key in _SECRET_FIELDS]
+    sites = patch.get("sites")
+    if isinstance(sites, dict):
+        sites = [sites]
+    if isinstance(sites, list):
+        for item in sites:
+            if isinstance(item, dict):
+                raw_cookie = _text(item.get("cookie"))
+                if raw_cookie:
+                    values.append(raw_cookie)
+                    cleaned = clean_cookie(raw_cookie)
+                    if cleaned and cleaned != raw_cookie:
+                        values.append(cleaned)
+    return values
+
+
+def _token_mentioned(patch: dict) -> bool:
+    if _text(patch.get("telegram_token")) or _text(patch.get("bot_token")):
+        return True
+    telegram = patch.get("telegram")
+    return isinstance(telegram, dict) and bool(_text(telegram.get("token")))
+
+
+def _with_scheme(value: str, default: str) -> str:
+    value = value.strip()
+    if not value or re.match(r"^[a-z][a-z0-9+.-]*://", value, re.IGNORECASE):
+        return value
+    return default + value
+
+
+def _repository(value: str) -> str:
+    value = value.strip()
+    if value.startswith("git@"):
+        checked = value
+    else:
+        checked = _with_scheme(value, "https://")
+    try:
+        return UpdateConfig(repository=checked).repository
+    except ValueError as exc:
+        raise ValueError("Git 仓库地址无效") from exc
+
+
+def _language(value: str) -> str:
+    mapped = _LANG.get(value.strip().lower(), _LANG.get(value.strip()))
+    if mapped is None:
+        raise ValueError("目录语言只支持中文或英文")
+    return mapped
+
+
+def _check_cron(cron: str, timezone: str) -> None:
+    try:
+        zone = ZoneInfo(timezone or "Asia/Shanghai")
+    except Exception as exc:
+        raise ValueError("时区无效") from exc
+    try:
+        CronTrigger.from_crontab(cron, timezone=zone)
+    except Exception as exc:
+        raise ValueError(f"签到时间无效：{cron}") from exc
+
+
+def _timezone(raw: dict) -> str:
+    scheduler = raw.get("scheduler")
+    if isinstance(scheduler, dict) and scheduler.get("timezone"):
+        return str(scheduler["timezone"])
+    return "Asia/Shanghai"
+
+
+def _site_id_from_url(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return re.sub(r"[^a-z0-9_-]+", "_", host).strip("_")
+
+
+def _host_of(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _match_site(sites: list, site_id: str, name: str = "", url: str = "") -> dict | None:
+    if site_id:
+        for item in sites:
+            if isinstance(item, dict) and str(item.get("id", "")).lower() == site_id.lower():
+                return item
+    target_host = _host_of(url) if url else ""
+    if target_host:
+        for item in sites:
+            if isinstance(item, dict) and _host_of(str(item.get("url", ""))) == target_host:
+                return item
+    if name and not url:
+        lowered = name.lower()
+        for item in sites:
+            if isinstance(item, dict) and str(item.get("name", "")).strip().lower() == lowered:
+                return item
+    return None
+
+
+def _optional_dict(value: object) -> dict[str, str] | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("checkin_body 必须是对象")
+    return {str(k): "" if v is None else str(v) for k, v in value.items()}
+
+
+def _optional_bool(value: object) -> bool | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in {0, 1}:
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"on", "1", "true", "yes", "开", "开启"}:
+        return True
+    if text in {"off", "0", "false", "no", "关", "关闭"}:
+        return False
+    raise ValueError("开关只能是开或关")
+
+
+def _text(value: object) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()

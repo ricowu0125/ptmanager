@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+VIDEO_SUFFIXES = {
+    ".mkv",
+    ".mp4",
+    ".avi",
+    ".m4v",
+    ".mov",
+    ".ts",
+    ".m2ts",
+    ".wmv",
+    ".flv",
+    ".webm",
+    ".iso",
+}
+SUBTITLE_SUFFIXES = {".srt", ".ass", ".ssa", ".sub", ".sup", ".idx"}
+
+_JUNK = re.compile(
+    r"(?i)\b(?:2160p|1080p|720p|480p|576p|4k|8k|uhd|hdr10?\+?|dolby|atmos|truehd|"
+    r"dts(?:-hd)?|aac|ac3|eac3|x264|x265|h\.?264|h\.?265|hevc|avc|"
+    r"blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|remux|proper|repack|"
+    r"extended|unrated|remastered|10bit|8bit|flac|opus|complete|season|"
+    r"内封|外挂|国语|粤语|中字|中英|字幕|高清|蓝光|特效)\b"
+)
+_EPISODE = re.compile(r"(?i)[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})")
+_X_EPISODE = re.compile(r"(?<!\d)(\d{1,2})[xX](\d{2})(?!\d)")
+_CN_SEASON = re.compile(r"第\s*(\d{1,2})\s*季")
+_CN_EPISODE = re.compile(r"第\s*(\d{1,3})\s*[集话]")
+_EN_SEASON = re.compile(r"(?i)Season\s*(\d{1,2})")
+_YEAR = re.compile(r"(?:19|20)\d{2}")
+_INVALID = re.compile(r'[<>:"/\\|?*\x00]')
+
+
+@dataclass(frozen=True)
+class PlannedLink:
+    src: Path
+    dest: Path
+
+
+def has_cjk(text: str) -> bool:
+    return any("\u4e00" <= char <= "\u9fff" for char in text)
+
+
+def parse_release(name: str) -> tuple[str, int | None]:
+    text = name.replace(".", " ").replace("_", " ")
+    text = re.sub(r"[\[\]【】()（）]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    match = _YEAR.search(text)
+    year = int(match.group()) if match else None
+    head = text[: match.start()] if match else text
+    head = _EPISODE.sub(" ", head)
+    head = _X_EPISODE.sub(" ", head)
+    head = _CN_SEASON.sub(" ", head)
+    head = _CN_EPISODE.sub(" ", head)
+    head = _EN_SEASON.sub(" ", head)
+    head = _JUNK.sub(" ", head)
+    head = re.sub(r"\s+", " ", head).strip(" -")
+    return head or text, year
+
+
+def parse_episode(rel: str) -> tuple[int, int] | None:
+    match = _EPISODE.search(rel)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    match = _X_EPISODE.search(rel)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    season_match = _CN_SEASON.search(rel) or _EN_SEASON.search(rel)
+    season = int(season_match.group(1)) if season_match else None
+    episode_match = _CN_EPISODE.search(rel)
+    if episode_match:
+        return season or 1, int(episode_match.group(1))
+    return None
+
+
+def folder_name(title: str, year: int | None) -> str:
+    title = sanitize_name(title)
+    if year:
+        return f"{title} ({year})"
+    return title
+
+
+def sanitize_name(name: str) -> str:
+    cleaned = _INVALID.sub(" ", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or "未命名"
+
+
+def looks_like_tv(paths: list[str]) -> bool:
+    return any(parse_episode(path) for path in paths)
+
+
+def plan_layout(
+    root: Path,
+    *,
+    kind: str,
+    title: str,
+    year: int | None,
+    files: list[tuple[Path, str]],
+) -> list[PlannedLink] | str:
+    """files 是 (本地路径, 原始相对路径)。返回链接计划，或一条失败原因。"""
+    show = sanitize_name(title)
+    folder = root / folder_name(show, year)
+    videos = [(src, rel) for src, rel in files if Path(rel).suffix.lower() in VIDEO_SUFFIXES]
+    if not videos:
+        return "没有可硬链接的视频文件"
+    if kind == "tv":
+        return _plan_tv(folder, show, videos, files)
+    return _plan_movie(folder, videos, files)
+
+
+def _plan_movie(
+    folder: Path,
+    videos: list[tuple[Path, str]],
+    files: list[tuple[Path, str]],
+) -> list[PlannedLink]:
+    ordered = sorted(videos, key=lambda item: item[0].name)
+    largest = max(videos, key=lambda item: _size_hint(item[0]))
+    links: list[PlannedLink] = []
+    used: set[str] = set()
+    for src, rel in ordered:
+        suffix = Path(rel).suffix.lower()
+        if src == largest[0] and rel == largest[1]:
+            name = f"{folder.name}{suffix}"
+        else:
+            name = _unique(sanitize_name(Path(rel).stem) + suffix, used)
+        used.add(name.lower())
+        links.append(PlannedLink(src, folder / name))
+    links.extend(_subtitles(folder, files, links))
+    return links
+
+
+def _plan_tv(
+    folder: Path,
+    show: str,
+    videos: list[tuple[Path, str]],
+    files: list[tuple[Path, str]],
+) -> list[PlannedLink] | str:
+    links: list[PlannedLink] = []
+    used: set[str] = set()
+    for src, rel in videos:
+        episode = parse_episode(rel)
+        if episode is None:
+            return f"剧集文件认不出季集：{rel}"
+        season, number = episode
+        name = f"{show} S{season:02d}E{number:02d}{Path(rel).suffix.lower()}"
+        if name.lower() in used:
+            return f"季集重复：{name}"
+        used.add(name.lower())
+        links.append(PlannedLink(src, folder / f"第 {season} 季" / name))
+    links.extend(_subtitles(folder, files, links))
+    return links
+
+
+def _subtitles(
+    folder: Path,
+    files: list[tuple[Path, str]],
+    videos: list[PlannedLink],
+) -> list[PlannedLink]:
+    by_episode: dict[tuple[int, int], PlannedLink] = {}
+    for item in videos:
+        episode = parse_episode(item.dest.name) or parse_episode(item.src.name)
+        if episode and episode not in by_episode:
+            by_episode[episode] = item
+    extra: list[PlannedLink] = []
+    for src, rel in files:
+        if Path(rel).suffix.lower() not in SUBTITLE_SUFFIXES:
+            continue
+        episode = parse_episode(rel)
+        target = by_episode.get(episode) if episode else None
+        if target is None and len(videos) == 1:
+            target = videos[0]
+        if target is None:
+            continue
+        suffix = Path(rel).suffix.lower()
+        dest = target.dest.with_suffix(suffix)
+        taken = {item.dest for item in extra}
+        index = 2
+        while dest in taken:
+            dest = target.dest.with_name(f"{target.dest.stem}.{index}{suffix}")
+            index += 1
+        extra.append(PlannedLink(src, dest))
+    return extra
+
+
+def _unique(name: str, used: set[str]) -> str:
+    if name.lower() not in used:
+        return name
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    index = 2
+    while f"{stem}-{index}{suffix}".lower() in used:
+        index += 1
+    return f"{stem}-{index}{suffix}"
+
+
+def _size_hint(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0

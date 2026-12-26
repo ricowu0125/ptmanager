@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PT 管理</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #14120f;
+      --bg-2: #1e1b16;
+      --bg-3: #2a261f;
+      --line: #433c32;
+      --text: #f6f1e7;
+      --muted: #b3aa9c;
+      --ok: #b7d39a;
+      --warn: #e6c27a;
+      --bad: #ef8d73;
+      --accent: #f0d7b4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.5 "Avenir Next", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+    }
+    header, main { width: min(1100px, calc(100% - 32px)); margin: 0 auto; }
+    header { padding: 28px 0 8px; display: flex; justify-content: space-between; gap: 16px; align-items: flex-end; }
+    h1 { margin: 0; font-size: 28px; font-weight: 650; letter-spacing: 0.02em; }
+    h2 { margin: 0 0 12px; font-size: 18px; }
+    p { margin: 0; }
+    .sub { color: var(--muted); margin-top: 4px; }
+    .pill { border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; background: var(--bg-2); max-width: 420px; }
+    .pill.ok { color: var(--ok); }
+    .pill.bad { color: var(--bad); }
+    .grid { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 16px; margin: 16px 0; }
+    section { background: var(--bg-2); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+    .banner { background: var(--bg-3); }
+    ul { margin: 0; padding-left: 18px; }
+    li { margin: 4px 0; }
+    .lv-ok { color: var(--ok); }
+    .lv-warn { color: var(--warn); }
+    .lv-error { color: var(--bad); }
+    .row { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+    .row:first-of-type { border-top: 0; }
+    .name { font-weight: 650; }
+    .meta { color: var(--muted); font-size: 13px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button, .linkish {
+      font: inherit;
+      color: var(--text);
+      background: transparent;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 6px 12px;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); color: #2a2118; border-color: var(--accent); font-weight: 650; }
+    button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    a { color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-top: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .mono, td.path, .foot { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+    .log { max-height: 460px; overflow: auto; }
+    .empty { color: var(--muted); }
+    .foot { color: var(--muted); padding: 8px 0 28px; }
+    @media (max-width: 800px) {
+      header { flex-direction: column; align-items: flex-start; }
+      .grid { grid-template-columns: 1fr; }
+      .pill { max-width: none; }
+      .row { align-items: flex-start; }
+      .row form, button { flex-shrink: 0; }
+      button { white-space: nowrap; }
+      th:nth-child(2), td:nth-child(2) { white-space: nowrap; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>PT 管理</h1>
+      <p class="sub">每日签到、下载完成后的硬链接、同一份文件自动辅种。</p>
+    </div>
+    <p class="pill {{ 'bad' if qb_status.startswith('未连接') else 'ok' }}">qBittorrent {{ qb_status }}</p>
+  </header>
+  <main>
+    {% if flash %}
+    <section class="banner">
+      <h2>这次运行</h2>
+      <ul>
+        {% for item in flash %}
+        <li class="lv-{{ item.level }}">{{ item.message }}</li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+
+    <div class="grid">
+      <section id="checkin">
+        <h2>签到</h2>
+        <form method="post" action="/actions/checkin" class="actions">
+          <button class="primary" type="submit">全部签到</button>
+        </form>
+        {% for site in sites %}
+        <div class="row">
+          <div>
+            <div class="name">{{ site.name }}</div>
+            <div class="meta">
+              <a href="{{ site.url }}" rel="noreferrer">{{ site.url }}</a>
+              · Cookie {{ '已填写' if site.cookie else '未填写' }}
+              · 签到 {{ '开' if site.checkin_enabled else '关' }}
+              · 搜索 {{ '开' if site.search_enabled else '关' }}
+            </div>
+            <div class="meta">
+              {% if site.last_at %}
+              上次 {{ site.last_at }} · {{ status_label.get(site.last_status, site.last_status) }} · {{ site.last_message }}
+              {% else %}
+              还没有签到记录
+              {% endif %}
+            </div>
+          </div>
+          <form method="post" action="/actions/checkin/{{ site.id }}">
+            <button type="submit">签到</button>
+          </form>
+        </div>
+        {% else %}
+        <p class="empty">还没有站点。编辑配置文件里的 sites。</p>
+        {% endfor %}
+      </section>
+
+      <section id="hardlink">
+        <h2>硬链接</h2>
+        <p class="meta">只在目标目录里增加路径，不移动、不删除下载文件。目标根目录必须已经存在，并且和下载在同一块磁盘。</p>
+        <div class="actions" style="margin: 12px 0;">
+          <form method="post" action="/actions/hardlink/preview"><button type="submit">预览</button></form>
+          <form method="post" action="/actions/hardlink"><button class="primary" type="submit">执行</button></form>
+        </div>
+        <ul>
+          {% for rule in rules %}
+          <li class="mono">{{ rule.categories | join('、') }} → {{ rule.dest }}</li>
+          {% else %}
+          <li class="empty">还没有规则。</li>
+          {% endfor %}
+        </ul>
+      </section>
+    </div>
+
+    <section id="reseed">
+      <h2>辅种</h2>
+      <p class="meta">用已完成的任务，到开启搜索的站点找同一份文件；目录不同就在硬链接目录里对齐。校验不到 100% 不会做种，移除任务时也不删除文件。</p>
+      <p class="meta">监听目录：<span class="mono">{{ watch_dir }}</span> · 硬链接目录：<span class="mono">{{ mirror_root }}</span></p>
+      <div class="actions" style="margin: 12px 0;">
+        <form method="post" action="/actions/reseed/preview"><button type="submit">预览</button></form>
+        <form method="post" action="/actions/reseed"><button class="primary" type="submit">执行</button></form>
+      </div>
+      {% if reseeds %}
+      <table>
+        <thead><tr><th>名称</th><th>状态</th><th>说明</th><th>时间</th></tr></thead>
+        <tbody>
+          {% for item in reseeds %}
+          <tr>
+            <td>{{ item.name }}<div class="mono">{{ item.remote_hash[:8] }} · {{ item.site_id }}</div></td>
+            <td>{{ status_label.get(item.status, item.status) }}</td>
+            <td class="path">{{ item.message }}</td>
+            <td class="mono">{{ item.updated_at }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="empty">还没有辅种记录。</p>
+      {% endif %}
+    </section>
+
+    <section>
+      <h2>计划</h2>
+      <ul>
+        {% for line in schedule_lines %}
+        <li>{{ line }}</li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <section>
+      <h2>记录</h2>
+      {% if events %}
+      <div class="log">
+        <table>
+          <thead><tr><th>时间</th><th>动作</th><th>内容</th></tr></thead>
+          <tbody>
+            {% for event in events %}
+            <tr>
+              <td class="mono">{{ event.created_at }}</td>
+              <td>{{ kind_label.get(event.kind, event.kind) }}</td>
+              <td class="lv-{{ event.level }}">{{ event.message }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="empty">还没有运行记录。</p>
+      {% endif %}
+    </section>
+    <p class="foot">配置 {{ source_path }} · 数据 {{ data_dir }} · ptmanager {{ version }}</p>
+  </main>
+</body>
+</html>

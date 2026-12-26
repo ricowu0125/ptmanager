@@ -1,0 +1,198 @@
+import os
+import time
+from pathlib import Path
+
+from ptmanager.config import AppConfig, HardlinkConfig, PathConfig, QbConfig
+from ptmanager.layout import DownloadLayoutService
+
+from helpers import FakeQB, add_completed, write_file
+
+
+class LayoutFakeQB(FakeQB):
+    def __init__(self, *, layout: str = "Original", save_path: str = "/downloads", local_root: Path | None = None):
+        super().__init__()
+        self._prefs = {"torrent_content_layout": layout, "save_path": save_path}
+        self._local_root = local_root
+        self.pref_updates: list[dict] = []
+        self.renamed: list[tuple[str, str, str]] = []
+
+    def preferences(self) -> dict:
+        return dict(self._prefs)
+
+    def set_preferences(self, values: dict) -> None:
+        self.pref_updates.append(dict(values))
+        self._prefs.update(values)
+
+    def rename_file(self, infohash: str, old_path: str, new_path: str) -> None:
+        self.renamed.append((infohash, old_path, new_path))
+        for item in self.files_data.get(infohash, []):
+            if item["name"] == old_path:
+                item["name"] = new_path
+        if self._local_root is not None:
+            src = self._local_root.joinpath(*old_path.split("/"))
+            dst = self._local_root.joinpath(*new_path.split("/"))
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.rename(dst)
+
+
+def test_enforces_subfolder_and_wraps_bare_qb_video_torrents(tmp_path):
+    down = tmp_path / "down"
+    down.mkdir()
+    write_file(down, "Inception.2010.1080p.mkv", 100)
+    write_file(down, "Inception.2010.1080p.srt", 10)
+    write_file(down, "AlreadyWrapped/Movie.mkv", 100)
+
+    qb = LayoutFakeQB(layout="Original", save_path="/downloads", local_root=down)
+    add_completed(
+        qb,
+        "h1",
+        "Inception.2010.1080p",
+        "",
+        Path("/downloads"),
+        [("Inception.2010.1080p.mkv", 100), ("Inception.2010.1080p.srt", 10)],
+    )
+    add_completed(
+        qb,
+        "h2",
+        "AlreadyWrapped",
+        "",
+        Path("/downloads"),
+        [("AlreadyWrapped/Movie.mkv", 100)],
+    )
+    # 辅种任务不应被强行 rename
+    qb.torrents_data.append(
+        {
+            "hash": "reseed1",
+            "name": "ReseedMovie",
+            "progress": 1,
+            "state": "uploading",
+            "save_path": "/downloads/mirror/reseed1",
+            "category": "pt-reseed",
+            "tags": "ptmanager-reseed",
+        }
+    )
+    qb.files_data["reseed1"] = [{"name": "ReseedMovie.mkv", "size": 50, "progress": 1}]
+
+    config = AppConfig(
+        paths=PathConfig(qb_prefix="/downloads", local_prefix=str(down)),
+        qbittorrent=QbConfig(enforce_subfolder=True, tidy_orphans=True),
+    )
+    results, wrapped = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+
+    assert qb.pref_updates == [{"torrent_content_layout": "Subfolder"}]
+    assert wrapped == {"h1"}
+    assert qb.renamed == [
+        ("h1", "Inception.2010.1080p.mkv", "Inception.2010.1080p/Inception.2010.1080p.mkv"),
+        ("h1", "Inception.2010.1080p.srt", "Inception.2010.1080p/Inception.2010.1080p.srt"),
+    ]
+    assert any("Subfolder" in item.message for item in results)
+    assert any("套入文件夹" in item.message for item in results)
+
+    # 第二轮幂等：已经 Subfolder 且 h1 已套入文件夹，不再重复操作
+    qb.pref_updates.clear()
+    qb.renamed.clear()
+    results2, wrapped2 = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+    assert qb.pref_updates == []
+    assert qb.renamed == []
+    assert wrapped2 == set()
+    assert results2 == []
+
+
+def test_tidies_historical_orphan_videos_and_protects_qb_tracked_and_fresh_files(tmp_path):
+    down = tmp_path / "down"
+    down.mkdir()
+    orphan_mkv = write_file(down, "Old.Movie.2020.mkv", 200)
+    orphan_srt = write_file(down, "Old.Movie.2020.chs.srt", 20)
+    orphan_mp4 = write_file(down, "Clip.2021.mp4", 150)
+    tracked_mkv = write_file(down, "Active.Seed.mkv", 300)
+    fresh_mkv = write_file(down, "Copying.Now.mkv", 120)
+    unrelated_txt = write_file(down, "readme.txt", 10)
+
+    old_ts = time.time() - 3600
+    for path in (orphan_mkv, orphan_srt, orphan_mp4, tracked_mkv):
+        os.utime(path, (old_ts, old_ts))
+
+    # 硬链接验证：整理历史裸视频后 inode 保持不变，已有硬链接不断
+    media_link = tmp_path / "media_copy.mkv"
+    os.link(orphan_mkv, media_link)
+
+    qb = LayoutFakeQB(layout="Subfolder", save_path="/downloads")
+    # Active.Seed.mkv 正在 checkingDL，不能被 renameFile 也不能被磁盘 orphan 整理误动
+    qb.torrents_data.append(
+        {
+            "hash": "busy1",
+            "name": "Active.Seed",
+            "progress": 0.5,
+            "state": "checkingDL",
+            "save_path": "/downloads",
+            "category": "",
+            "tags": "",
+        }
+    )
+    qb.files_data["busy1"] = [{"name": "Active.Seed.mkv", "size": 300, "progress": 0.5}]
+
+    config = AppConfig(
+        paths=PathConfig(qb_prefix="/downloads", local_prefix=str(down)),
+        hardlink=HardlinkConfig(root=str(tmp_path / "library")),
+        qbittorrent=QbConfig(enforce_subfolder=True, tidy_orphans=True),
+    )
+
+    # 先预览，不移动文件
+    preview, _ = DownloadLayoutService(config, min_orphan_age_seconds=60).run(qb, dry_run=True)
+    assert orphan_mkv.is_file()
+    assert any("将整理历史裸视频" in item.message for item in preview)
+
+    # 正式执行
+    results, _ = DownloadLayoutService(config, min_orphan_age_seconds=60).run(qb, dry_run=False)
+    moved_mkv = down / "Old.Movie.2020" / "Old.Movie.2020.mkv"
+    moved_srt = down / "Old.Movie.2020" / "Old.Movie.2020.chs.srt"
+    moved_mp4 = down / "Clip.2021" / "Clip.2021.mp4"
+
+    assert not orphan_mkv.exists()
+    assert moved_mkv.is_file()
+    assert moved_srt.is_file()
+    assert moved_mp4.is_file()
+    assert moved_mkv.stat().st_ino == media_link.stat().st_ino
+    assert tracked_mkv.is_file()
+    assert fresh_mkv.is_file()
+    assert unrelated_txt.is_file()
+    assert any("Old.Movie.2020.mkv" in item.message for item in results)
+    assert any("Clip.2021.mp4" in item.message for item in results)
+
+
+def test_skips_orphan_tidy_if_qb_file_listing_failed_and_avoids_double_wrap(tmp_path):
+    down = tmp_path / "down"
+    dedicated = down / "Solo.2022"
+    write_file(dedicated, "Solo.2022.mkv", 50)
+    orphan = write_file(down, "Legacy.mp4", 50)
+
+    class BrokenFilesQB(LayoutFakeQB):
+        def files(self, infohash: str) -> list[dict]:
+            if infohash == "broken":
+                raise RuntimeError("boom")
+            return super().files(infohash)
+
+    qb = BrokenFilesQB(layout="Subfolder", save_path="/downloads")
+    add_completed(qb, "solo", "Solo.2022", "", Path("/downloads/Solo.2022"), [("Solo.2022.mkv", 50)])
+    qb.torrents_data.append(
+        {
+            "hash": "broken",
+            "name": "Broken",
+            "progress": 1,
+            "state": "uploading",
+            "save_path": "/downloads",
+            "category": "",
+            "tags": "",
+        }
+    )
+
+    config = AppConfig(paths=PathConfig(qb_prefix="/downloads", local_prefix=str(down)))
+    results, wrapped = DownloadLayoutService(config, min_orphan_age_seconds=0).run(qb)
+
+    # 已经在 Solo.2022/ 目录里的任务不会被双重包裹
+    assert wrapped == set()
+    assert qb.renamed == []
+    # 因有任务文件列表读取失败，磁盘上的 Legacy.mp4 不会被误动
+    assert orphan.is_file()
+    assert any("暂不整理磁盘历史裸视频" in item.message for item in results)

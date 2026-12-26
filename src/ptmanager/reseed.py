@@ -1,0 +1,484 @@
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+from ptmanager.config import AppConfig
+from ptmanager.db import Database
+from ptmanager.fsutil import LinkError, place_link
+from ptmanager.matcher import plan_match
+from ptmanager.models import (
+    RESEED_CATEGORY,
+    RESEED_TAG,
+    FileNode,
+    LocalTorrent,
+    ParsedTorrent,
+    StepResult,
+)
+from ptmanager.paths import map_save_path, safe_parts, split_rel, split_tags, unmap_save_path
+from ptmanager.qbittorrent import QbError
+from ptmanager.sites.nexusphp import NexusPHPAdapter, SiteError, is_placeholder
+from ptmanager.textutil import human_bytes
+from ptmanager.timeutil import age_seconds, now_text, today_text
+from ptmanager.torrent import parse_torrent
+
+_ACTIVE = {"uploading", "stalledUP", "queuedUP", "forcedUP"}
+_KEEP = {"mismatch", "seeding", "checking", "added"}
+
+
+class ReseedService:
+    def __init__(self, config: AppConfig, db: Database):
+        self.config = config
+        self.db = db
+        self._mirror_note = False
+
+    def run(self, qb, *, dry_run: bool = False, limit: int | None = None) -> list[StepResult]:
+        results = self.promote(qb, dry_run=dry_run)
+        if not self.config.reseed.enabled:
+            results.append(StepResult("warn", "辅种已在配置里关闭"))
+            return results
+        locals_, notes = load_locals(
+            qb,
+            qb_prefix=self.config.paths.qb_prefix,
+            local_prefix=self.config.paths.local_prefix,
+        )
+        results.extend(notes)
+        if not locals_:
+            results.append(StepResult("info", "没有可用于辅种的已完成任务"))
+            return results
+        budget = self.config.reseed.max_new_per_run if limit is None else max(0, limit)
+        stats = {"added": 0, "checked": 0, "small": 0}
+        self._from_watch(qb, locals_, stats, budget, dry_run, results)
+        if stats["added"] < budget:
+            self._from_sites(qb, locals_, stats, budget, dry_run, results)
+        if not dry_run:
+            results.extend(self.promote(qb, dry_run=False))
+        verb = "将添加" if dry_run else "已添加"
+        results.append(
+            StepResult(
+                "info",
+                f"辅种{'预览' if dry_run else '完成'}：{verb} {stats['added']} 个，"
+                f"检查 {stats['checked']} 个种子，跳过小种子 {stats['small']} 个。"
+                "校验到 100% 才会开始做种。",
+            )
+        )
+        return results
+
+    def search_for(self, qb, infohashes: set[str], *, dry_run: bool = False) -> list[StepResult]:
+        """只为刚完成硬链接的这些任务做一轮辅种，不重复跑校验推进。"""
+        if not self.config.reseed.enabled:
+            return [StepResult("warn", "辅种已在配置里关闭")]
+        wanted = {item.lower() for item in infohashes if item}
+        if not wanted:
+            return []
+        locals_, notes = load_locals(
+            qb,
+            qb_prefix=self.config.paths.qb_prefix,
+            local_prefix=self.config.paths.local_prefix,
+        )
+        locals_ = [item for item in locals_ if item.infohash.lower() in wanted]
+        results = list(notes)
+        if not locals_:
+            return results
+        budget = self.config.reseed.max_new_per_run
+        stats = {"added": 0, "checked": 0, "small": 0}
+        self._from_sites(qb, locals_, stats, budget, dry_run, results)
+        if stats["added"] or stats["checked"]:
+            verb = "将添加" if dry_run else "已添加"
+            results.append(
+                StepResult(
+                    "info",
+                    f"完成任务的辅种：{verb} {stats['added']} 个，检查 {stats['checked']} 个种子。",
+                )
+            )
+        return results
+
+    def promote(self, qb, *, dry_run: bool = False) -> list[StepResult]:
+        if not dry_run:
+            self._adopt(qb)
+        results: list[StepResult] = []
+        for row in self.db.reseed_by_status(("added", "checking")):
+            info = qb.torrent(row["remote_hash"])
+            name = row["name"] or row["remote_hash"]
+            age = age_seconds(row["updated_at"], self.config.scheduler.timezone)
+            if info is None:
+                if age < self.config.reseed.mismatch_grace_seconds:
+                    continue
+                self._update(row, "error", "客户端里找不到这个任务", dry_run)
+                results.append(StepResult("warn", f"《{name}》在客户端里找不到"))
+                continue
+            state = str(info.get("state") or "")
+            progress = float(info.get("progress") or 0)
+            if _busy(state):
+                continue
+            if progress >= 0.999:
+                if not dry_run and state not in _ACTIVE:
+                    qb.start(row["remote_hash"])
+                message = "校验完成，已开始做种" if not dry_run else "校验已完成，将开始做种"
+                self._update(row, "seeding", message, dry_run)
+                results.append(StepResult("ok", f"《{name}》：{message}"))
+                continue
+            if age < self.config.reseed.mismatch_grace_seconds:
+                continue
+            message = f"校验进度只有 {progress:.1%}，未开始做种"
+            if not dry_run and self.config.reseed.remove_on_mismatch:
+                try:
+                    qb.delete(row["remote_hash"])
+                    message += "。已从客户端移除任务，磁盘文件还在"
+                except QbError as exc:
+                    message += f"。移除任务失败：{exc}"
+            self._update(row, "mismatch", message, dry_run)
+            results.append(StepResult("warn", f"《{name}》：{message}"))
+        return results
+
+    def _from_watch(self, qb, locals_, stats, budget, dry_run, results) -> None:
+        watch = self.config.reseed.watch_dir
+        if not watch:
+            return
+        folder = Path(watch)
+        if not folder.is_dir():
+            results.append(StepResult("warn", f"辅种监听目录不存在：{folder}"))
+            return
+        paths = sorted({*folder.glob("*.torrent"), *folder.glob("*.TORRENT")})
+        for path in paths:
+            if stats["added"] >= budget:
+                break
+            if path.name.startswith("."):
+                continue
+            try:
+                data = path.read_bytes()
+                parsed = parse_torrent(data)
+            except (OSError, ValueError) as exc:
+                results.append(StepResult("error", f"无法解析 {path.name}：{exc}"))
+                continue
+            if self._consider(qb, locals_, parsed, data, "watch", stats, dry_run, results):
+                stats["added"] += 1
+
+    def _from_sites(self, qb, locals_, stats, budget, dry_run, results) -> None:
+        sites = [
+            site
+            for site in self.config.sites
+            if site.search.enabled and site.type == "nexusphp" and not is_placeholder(site.url)
+        ]
+        if not sites and not self.config.reseed.watch_dir:
+            results.append(StepResult("info", "没有开启搜索的站点，也没有 reseed.watch_dir"))
+            return
+        ordered = sorted(locals_, key=lambda item: item.total_bytes, reverse=True)
+        day = today_text(self.config.scheduler.timezone)
+        for site in sites:
+            if stats["added"] >= budget:
+                break
+            if not site.cookie:
+                results.append(StepResult("warn", f"{site.name} 未配置 Cookie，跳过辅种搜索"))
+                continue
+            searched = 0
+            adapter = NexusPHPAdapter(site, self.config.http)
+            try:
+                with adapter.open_client() as client:
+                    for local in ordered:
+                        if stats["added"] >= budget or searched >= self.config.reseed.max_locals_per_run:
+                            break
+                        if self.db.searched(site.id, local.infohash, day):
+                            continue
+                        searched += 1
+                        try:
+                            hits = adapter.search(client, _query(local.name))
+                        except SiteError as exc:
+                            results.append(StepResult("error", f"{site.name} 搜索《{local.name}》失败：{exc}"))
+                            break
+                        self._pause()
+                        done = True
+                        for hit in hits[: self.config.reseed.max_hits_per_site]:
+                            if stats["added"] >= budget:
+                                done = False
+                                break
+                            try:
+                                data = self._download(adapter, client, site.id, hit)
+                            except SiteError as exc:
+                                results.append(StepResult("warn", f"{site.name} #{hit.torrent_id}：{exc}"))
+                                self._pause()
+                                continue
+                            self._pause()
+                            try:
+                                parsed = parse_torrent(data)
+                            except ValueError as exc:
+                                results.append(StepResult("warn", f"{site.name} #{hit.torrent_id} 不是有效种子：{exc}"))
+                                continue
+                            if self._consider(qb, locals_, parsed, data, site.id, stats, dry_run, results):
+                                stats["added"] += 1
+                        if done and not dry_run:
+                            self.db.mark_searched(site.id, local.infohash, day)
+            except SiteError as exc:
+                results.append(StepResult("error", f"{site.name}：{exc}"))
+
+    def _consider(self, qb, locals_, parsed: ParsedTorrent, data: bytes, site_id: str, stats, dry_run: bool, results) -> bool:
+        remote_hash = parsed.infohash.lower()
+        if any(item.infohash == remote_hash for item in locals_):
+            return False
+        if not _big_enough(self.config, parsed):
+            stats["small"] += 1
+            return False
+        existing = qb.torrent(remote_hash)
+        if existing:
+            if not dry_run:
+                self._adopt_torrent(existing, parsed.name, site_id)
+            return False
+        stats["checked"] += 1
+        matches = _rank(locals_, parsed.files)
+        chosen = None
+        for local, plan in matches:
+            row = self.db.get_reseed(local.infohash, remote_hash)
+            if row and row["status"] in _KEEP:
+                continue
+            chosen = (local, plan)
+            break
+        if chosen is None:
+            return False
+        local, plan = chosen
+        save_path, ready = self._save_path(local, parsed, plan, dry_run, results)
+        if not ready or save_path is None:
+            return False
+        label = "相同目录" if plan.mode == "same_layout" else "硬链接对照"
+        summary = f"《{parsed.name}》←《{local.name}》（{label}，{human_bytes(parsed.total_bytes)}）"
+        if dry_run:
+            results.append(StepResult("ok", f"将添加{summary}"))
+            return True
+        tags = [RESEED_TAG, f"from-{site_id}"]
+        try:
+            qb.add_torrent(
+                data,
+                save_path=save_path,
+                category=RESEED_CATEGORY,
+                tags=tags,
+                stopped=True,
+            )
+        except QbError as exc:
+            again = qb.torrent(remote_hash)
+            if again:
+                self._adopt_torrent(again, parsed.name, site_id)
+                return False
+            results.append(StepResult("error", f"添加{summary}失败：{exc}"))
+            return False
+        stamp = now_text(self.config.scheduler.timezone)
+        self.db.save_reseed(
+            source_hash=local.infohash,
+            remote_hash=remote_hash,
+            site_id=site_id,
+            name=parsed.name,
+            status="checking",
+            message="已添加，等待校验",
+            save_path=save_path,
+            now=stamp,
+        )
+        try:
+            qb.recheck(remote_hash)
+        except QbError as exc:
+            results.append(StepResult("warn", f"{summary}已添加，但校验请求失败：{exc}"))
+        results.append(StepResult("ok", f"已添加{summary}"))
+        return True
+
+    def _save_path(self, local, parsed, plan, dry_run, results) -> tuple[str | None, bool]:
+        if plan.mode == "same_layout":
+            base = str(Path(local.save_path) / plan.subpath) if plan.subpath else local.save_path
+            return (
+                unmap_save_path(base, self.config.paths.qb_prefix, self.config.paths.local_prefix),
+                True,
+            )
+        root_text = self.config.reseed.mirror_root
+        if not root_text:
+            if not self._mirror_note:
+                self._mirror_note = True
+                results.append(
+                    StepResult(
+                        "warn",
+                        "有种子的目录结构和本地不一致。配置 reseed.mirror_root（必须和下载在同一块磁盘）后才能为它们做硬链接。",
+                    )
+                )
+            return None, False
+        root = Path(root_text)
+        if not root.is_dir():
+            if not self._mirror_note:
+                self._mirror_note = True
+                results.append(
+                    StepResult(
+                        "error",
+                        f"辅种硬链接目录不存在：{root}。请先手动创建，并且它要和下载目录在同一块磁盘。",
+                    )
+                )
+            return None, False
+        try:
+            base = _materialize(root, parsed.infohash, plan.links, dry_run=dry_run)
+        except LinkError as exc:
+            results.append(StepResult("error", f"《{parsed.name}》无法硬链接：{exc}"))
+            return None, False
+        return (
+            unmap_save_path(str(base), self.config.paths.qb_prefix, self.config.paths.local_prefix),
+            True,
+        )
+
+    def _download(self, adapter, client, site_id: str, hit) -> bytes:
+        folder = Path(self.config.data_dir) / "torrent-cache"
+        folder.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", hit.torrent_id)
+        path = folder / f"{site_id}-{safe_id}.torrent"
+        if path.is_file():
+            cached = path.read_bytes()
+            if cached.startswith(b"d"):
+                return cached
+        data = adapter.download(client, hit)
+        path.write_bytes(data)
+        return data
+
+    def _adopt(self, qb) -> None:
+        for torrent in qb.torrents():
+            self._adopt_torrent(torrent, str(torrent.get("name") or ""), "client")
+
+    def _adopt_torrent(self, torrent: dict, name: str, site_id: str) -> None:
+        tags = set(split_tags(str(torrent.get("tags") or "")))
+        infohash = str(torrent.get("hash") or "").lower()
+        if RESEED_TAG not in tags or not infohash or self.db.has_remote(infohash):
+            return
+        progress = float(torrent.get("progress") or 0)
+        state = str(torrent.get("state") or "")
+        status = "seeding" if progress >= 0.999 and not _busy(state) else "checking"
+        self.db.save_reseed(
+            source_hash="",
+            remote_hash=infohash,
+            site_id=site_id,
+            name=name,
+            status=status,
+            message="从客户端认领的辅种任务",
+            save_path=str(torrent.get("save_path") or ""),
+            now=now_text(self.config.scheduler.timezone),
+        )
+
+    def _update(self, row: dict, status: str, message: str, dry_run: bool) -> None:
+        if dry_run:
+            return
+        self.db.update_reseed(
+            row["source_hash"],
+            row["remote_hash"],
+            status=status,
+            message=message,
+            now=now_text(self.config.scheduler.timezone),
+        )
+
+    def _pause(self) -> None:
+        if self.config.reseed.pause_seconds:
+            time.sleep(self.config.reseed.pause_seconds)
+
+
+def load_locals(
+    qb,
+    *,
+    qb_prefix: str = "",
+    local_prefix: str = "",
+) -> tuple[list[LocalTorrent], list[StepResult]]:
+    found: list[LocalTorrent] = []
+    notes: list[StepResult] = []
+    missing = 0
+    for torrent in qb.torrents(torrent_filter="completed"):
+        name = str(torrent.get("name") or torrent.get("hash") or "未命名")
+        category = str(torrent.get("category") or "")
+        tags = split_tags(str(torrent.get("tags") or ""))
+        if RESEED_TAG in tags or category == RESEED_CATEGORY:
+            continue
+        if float(torrent.get("progress") or 0) < 0.999:
+            continue
+        infohash = str(torrent.get("hash") or "").lower()
+        save_path = map_save_path(str(torrent.get("save_path") or ""), qb_prefix, local_prefix)
+        if not infohash or not save_path:
+            missing += 1
+            if missing <= 8:
+                notes.append(StepResult("warn", f"跳过《{name}》：没有保存路径"))
+            continue
+        try:
+            raw_files = qb.files(infohash)
+        except Exception as exc:
+            notes.append(StepResult("warn", f"跳过《{name}》：无法读取文件（{exc}）"))
+            continue
+        nodes: list[FileNode] = []
+        absent = False
+        for item in raw_files:
+            if float(item.get("progress") or 0) < 0.999:
+                continue
+            parts = split_rel(str(item.get("name") or ""))
+            if parts is None:
+                absent = True
+                break
+            abs_path = Path(save_path, *parts)
+            if not abs_path.is_file():
+                absent = True
+                break
+            nodes.append(FileNode(parts, int(item.get("size") or 0), str(abs_path)))
+        if absent or not nodes:
+            missing += 1
+            if missing <= 8:
+                notes.append(StepResult("warn", f"跳过《{name}》：有文件不在磁盘上"))
+            continue
+        found.append(
+            LocalTorrent(
+                infohash=infohash,
+                name=name,
+                category=category,
+                tags=tags,
+                save_path=save_path,
+                files=tuple(nodes),
+            )
+        )
+    if missing > 8:
+        notes.append(StepResult("info", f"另有 {missing - 8} 个任务因为文件不在磁盘上被跳过"))
+    return found, notes
+
+
+def _rank(locals_: list[LocalTorrent], remote_files: tuple[FileNode, ...]):
+    found = []
+    index: dict[int, list[LocalTorrent]] = {}
+    for local in locals_:
+        seen: set[int] = set()
+        for node in local.files:
+            if node.size in seen:
+                continue
+            seen.add(node.size)
+            index.setdefault(node.size, []).append(local)
+    if not remote_files:
+        return []
+    largest = max(node.size for node in remote_files)
+    seen_hash: set[str] = set()
+    for local in index.get(largest, []):
+        if local.infohash in seen_hash:
+            continue
+        seen_hash.add(local.infohash)
+        plan = plan_match(list(local.files), list(remote_files))
+        if plan is not None:
+            found.append((0 if plan.mode == "same_layout" else 1, local.name, local, plan))
+    found.sort(key=lambda item: (item[0], item[1]))
+    return [(item[2], item[3]) for item in found]
+
+
+def _materialize(root: Path, infohash: str, links, *, dry_run: bool) -> Path:
+    base = root / infohash
+    if safe_parts((infohash,)) is None:
+        raise LinkError("种子哈希不能作为目录名")
+    for src_text, parts in links:
+        cleaned = safe_parts(parts)
+        if cleaned is None:
+            raise LinkError("种子路径不安全")
+        place_link(Path(src_text), base.joinpath(*cleaned), root, dry_run=dry_run)
+    return base
+
+
+def _big_enough(config: AppConfig, parsed: ParsedTorrent) -> bool:
+    return (
+        parsed.total_bytes >= config.reseed.min_total_bytes
+        and parsed.largest_file >= config.reseed.min_largest_file_bytes
+    )
+
+
+def _busy(state: str) -> bool:
+    return state.startswith("checking") or state in {"moving", "allocating", "metaDL", "queuedDL"}
+
+
+def _query(name: str) -> str:
+    return re.sub(r"\s+", " ", name).strip()[:150]

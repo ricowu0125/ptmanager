@@ -1,0 +1,209 @@
+from ptmanager.config import AppConfig, ReSeedConfig
+from ptmanager.db import Database
+from ptmanager.reseed import ReseedService
+from ptmanager.timeutil import now_text
+from ptmanager.torrent import parse_torrent
+
+from helpers import FakeQB, add_completed, make_torrent, write_file
+
+
+def _service(tmp_path, **reseed):
+    watch = tmp_path / "watch"
+    mirror = tmp_path / "mirror"
+    watch.mkdir()
+    mirror.mkdir()
+    options = {
+        "watch_dir": str(watch),
+        "mirror_root": str(mirror),
+        "pause_seconds": 0,
+        "min_total_bytes": 1,
+        "min_largest_file_bytes": 1,
+        "mismatch_grace_seconds": 60,
+    }
+    options.update(reseed)
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        reseed=ReSeedConfig(**options),
+    )
+    db = Database(tmp_path / "data" / "pt.db")
+    return ReseedService(config, db), db, watch, mirror
+
+
+def test_same_layout_adds_against_the_original_save_path(tmp_path):
+    save = tmp_path / "down"
+    write_file(save, "Movie/a.mkv", 100)
+    service, db, watch, _mirror = _service(tmp_path)
+    local = make_torrent("Movie", [(("a.mkv",), 100)], source=b"local")
+    remote = make_torrent("Movie", [(("a.mkv",), 100)], source=b"remote")
+    local_hash = parse_torrent(local).infohash
+    (watch / "remote.torrent").write_bytes(remote)
+    fake = FakeQB()
+    add_completed(fake, local_hash, "Movie", "movies", save, [("Movie/a.mkv", 100)])
+
+    results = service.run(fake)
+    assert fake.added[0]["save_path"] == str(save)
+    assert fake.added[0]["stopped"] is True
+    assert "ptmanager-reseed" in fake.added[0]["tags"]
+    assert fake.rechecked == [parse_torrent(remote).infohash]
+    assert any(item.message.startswith("已添加") for item in results)
+    assert db.recent_reseed(1)[0]["status"] == "checking"
+
+
+def test_different_root_is_hardlinked_under_mirror_root(tmp_path):
+    save = tmp_path / "down"
+    src = write_file(save, "Movie/a.mkv", 80)
+    service, _db, watch, mirror = _service(tmp_path)
+    local = make_torrent("Movie", [(("a.mkv",), 80)], source=b"local")
+    remote = make_torrent("Other", [(("a.mkv",), 80)], source=b"remote")
+    remote_hash = parse_torrent(remote).infohash
+    (watch / "remote.torrent").write_bytes(remote)
+    fake = FakeQB()
+    add_completed(fake, parse_torrent(local).infohash, "Movie", "movies", save, [("Movie/a.mkv", 80)])
+
+    service.run(fake)
+    linked = mirror / remote_hash / "Other" / "a.mkv"
+    assert linked.stat().st_ino == src.stat().st_ino
+    assert fake.added[0]["save_path"] == str(mirror / remote_hash)
+
+
+def test_unrelated_torrent_is_not_added(tmp_path):
+    save = tmp_path / "down"
+    write_file(save, "Movie/a.mkv", 40)
+    service, _db, watch, mirror = _service(tmp_path)
+    local = make_torrent("Movie", [(("a.mkv",), 40)], source=b"local")
+    remote = make_torrent("Other", [(("b.mkv",), 40)], source=b"remote")
+    (watch / "remote.torrent").write_bytes(remote)
+    fake = FakeQB()
+    add_completed(fake, parse_torrent(local).infohash, "Movie", "movies", save, [("Movie/a.mkv", 40)])
+    service.run(fake)
+    assert fake.added == []
+    assert list(mirror.iterdir()) == []
+
+
+def test_promote_starts_completed_and_drops_mismatch_without_deleting_bytes(tmp_path):
+    service, db, _watch, _mirror = _service(tmp_path, mismatch_grace_seconds=0)
+    fake = FakeQB()
+    fake.torrents_data.append(
+        {
+            "hash": "donehash",
+            "name": "Done",
+            "progress": 1,
+            "state": "stoppedUP",
+            "save_path": "/tmp",
+            "category": "pt-reseed",
+            "tags": "ptmanager-reseed",
+        }
+    )
+    fake.torrents_data.append(
+        {
+            "hash": "badhash",
+            "name": "Bad",
+            "progress": 0.2,
+            "state": "stoppedDL",
+            "save_path": "/tmp",
+            "category": "pt-reseed",
+            "tags": "ptmanager-reseed",
+        }
+    )
+    fake.torrents_data.append(
+        {
+            "hash": "busyhash",
+            "name": "Busy",
+            "progress": 0.4,
+            "state": "checkingDL",
+            "save_path": "/tmp",
+            "category": "pt-reseed",
+            "tags": "ptmanager-reseed",
+        }
+    )
+    old = "2000-01-01 00:00:00"
+    for infohash, name in (("donehash", "Done"), ("badhash", "Bad"), ("busyhash", "Busy")):
+        db.save_reseed(
+            source_hash="src",
+            remote_hash=infohash,
+            site_id="watch",
+            name=name,
+            status="checking",
+            message="等待",
+            save_path="/tmp",
+            now=old,
+        )
+
+    service.promote(fake)
+    assert fake.started == ["donehash"]
+    assert fake.deleted == ["badhash"]
+    assert db.get_reseed("src", "donehash")["status"] == "seeding"
+    assert db.get_reseed("src", "badhash")["status"] == "mismatch"
+    assert "文件还在" in db.get_reseed("src", "badhash")["message"] or "磁盘文件还在" in db.get_reseed("src", "badhash")["message"]
+    assert db.get_reseed("src", "busyhash")["status"] == "checking"
+
+
+def test_fresh_incomplete_check_is_not_marked_mismatch(tmp_path):
+    service, db, _watch, _mirror = _service(tmp_path, mismatch_grace_seconds=3600)
+    fake = FakeQB()
+    fake.torrents_data.append(
+        {
+            "hash": "newhash",
+            "name": "New",
+            "progress": 0,
+            "state": "stoppedDL",
+            "save_path": "/tmp",
+            "category": "pt-reseed",
+            "tags": "ptmanager-reseed",
+        }
+    )
+    db.save_reseed(
+        source_hash="src",
+        remote_hash="newhash",
+        site_id="watch",
+        name="New",
+        status="checking",
+        message="等待",
+        save_path="/tmp",
+        now=now_text("Asia/Shanghai"),
+    )
+    service.promote(fake)
+    assert fake.deleted == []
+    assert db.get_reseed("src", "newhash")["status"] == "checking"
+
+
+def test_wrapped_local_single_file_reseeds_bare_remote_into_subfolder(tmp_path):
+    from ptmanager.bencode import bencode
+    from ptmanager.config import PathConfig
+
+    save = tmp_path / "down"
+    write_file(save, "Solo.2024/Solo.2024.mkv", 100)
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    remote_raw = bencode(
+        {
+            b"announce": b"http://tracker.example/announce",
+            b"info": {
+                b"name": b"Solo.2024.mkv",
+                b"piece length": 16384,
+                b"pieces": b"\x22" * 20,
+                b"length": 100,
+                b"source": b"remote-single",
+            },
+        }
+    )
+    (watch / "solo.torrent").write_bytes(remote_raw)
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        paths=PathConfig(qb_prefix="/downloads", local_prefix=str(save)),
+        reseed=ReSeedConfig(
+            watch_dir=str(watch),
+            pause_seconds=0,
+            min_total_bytes=1,
+            min_largest_file_bytes=1,
+        ),
+    )
+    db = Database(tmp_path / "data" / "pt.db")
+    fake = FakeQB()
+    add_completed(fake, "local1", "Solo.2024", "", save.parent / ".." / "downloads", [])
+    fake.torrents_data[0]["save_path"] = "/downloads"
+    fake.files_data["local1"] = [{"name": "Solo.2024/Solo.2024.mkv", "size": 100, "progress": 1}]
+
+    ReseedService(config, db).run(fake)
+    assert len(fake.added) == 1
+    assert fake.added[0]["save_path"] == "/downloads/Solo.2024"

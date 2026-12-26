@@ -1,0 +1,118 @@
+# 复制为 config/config.yaml 后再填写（config/ 和 config.yaml 均在 .gitignore 中，不会上传 Git）。
+# 只需配置 Telegram token + DeepSeek 密钥（也可写在本地 .env 里），
+# 其余配置（各站点 Cookie、qB 地址、下载位置、硬链接位置、TMDB Key 等）均可直接发给 Telegram 机器人由 DeepSeek 自动拆分写入。
+
+qbittorrent:
+  url: "http://127.0.0.1:8080"  # Docker 使用 host 网络时，这就是 NAS 上的 qBittorrent
+  username: "admin"
+  password: "adminadmin"   # qBittorrent WebUI 密码。如果本机已免登录，两项都留空。
+  enforce_subfolder: true  # 自动把 qB 全局布局设为「创建子文件夹」，并给已有裸视频任务套文件夹（不断种）
+  tidy_orphans: true       # 自动整理下载目录里历史遗留、未被 qB 追踪的裸 mkv/mp4 等视频文件
+
+# 下面这些项都可以直接发一句话给 Telegram 机器人由 DeepSeek 拆分保存，改完立即生效。
+paths:
+  qb_prefix: ""            # qB 里看到的下载路径前缀，例如 "/downloads"
+  local_prefix: ""         # 同一目录在本机/容器里的路径。两边一致就留空。
+
+tmdb:
+  api_key: ""              # 只用来查中文片名。也可放 .env 的 TMDB_API_KEY 或直接发给机器人
+
+telegram:
+  token: ""                # BotFather 给的 token。也可放 .env 的 TELEGRAM_BOT_TOKEN（不能在对话里修改）
+  allowed_user_ids: []     # 只允许这些 Telegram 用户。也可放 .env 的 TELEGRAM_ALLOWED_USER_IDS；留空时给机器人发消息会回复你的 ID
+  proxy: ""                # 连不上 Telegram 或 TMDB 时再填，例如 "http://127.0.0.1:7890"（也可放 TELEGRAM_PROXY）
+
+# 在 Telegram 里直接把一整段配置发给机器人即可（站点、Cookie、qB 地址、下载目录、硬链接目录等）。
+# DeepSeek 负责拆分整理，程序校验通过后才保存。
+llm:
+  base_url: "https://api.deepseek.com"
+  api_key: ""              # 也可只设本地 .env 里的 DEEPSEEK_API_KEY。不会发回 Telegram，也不会上传 Git
+  model: "deepseek-flash"  # 便宜快速的默认模型。要更强可以改成 deepseek-v4-pro
+  proxy: ""                # 留空则用 http.proxy
+
+library:
+  language: zh             # 目录名优先中文。可选 en
+
+data_dir: "./data"
+
+http:
+  timeout_seconds: 20
+  proxy: ""
+  user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 ptmanager/0.1"
+
+update:
+  enabled: true
+  interval_minutes: 5      # 每 5 分钟检查 Git 公开仓库更新，有新提交自动热重启进程，无需重启 Docker
+  remote: origin
+  branch: main
+  repository: "https://github.com/ricowu0125/ptmanager.git"
+  token: ""                # 公开仓库留空即可；私有仓库才填 GitHub token。不会发回 Telegram
+  checkout: ""             # 留空时，Docker 使用环境变量 PT_CHECKOUT（镜像里是 /opt/pt）
+
+scheduler:
+  enabled: true
+  timezone: "Asia/Shanghai"
+  checkin_cron: "10 8 * * *"   # 分 时 日 月 周
+  poll_seconds: 60             # 多久向 qB 看一次刚下完的任务
+  hardlink_minutes: 10
+  reseed_hours: 6
+
+checkin:
+  pause_seconds: 2
+
+hardlink:
+  # 电影和剧集都直接放在这个目录下，不再分「电影 / 电视剧」一层。
+  # 目录必须先手动建好，并且和下载在同一块磁盘。工具不会创建这个根目录。
+  root: ""
+  # 带这些标签的任务不做硬链接。辅种任务会自动带 ptmanager-reseed。
+  skip_tags: ["ptmanager-reseed", "no-hardlink"]
+  skip_categories: []
+  exclude:
+    - "*sample*"
+    - "*Sample*"
+    - "*.exe"
+    - "Thumbs.db"
+    - ".DS_Store"
+  rules: []
+
+reseed:
+  enabled: true
+  watch_dir: ""             # 可选。把 .torrent 放进来，和本地已完成任务对上就辅种。
+  mirror_root: ""           # 目录结构不一致时，在这里建硬链接树。必须和下载是同一块磁盘，并且目录要先存在。
+  pause_seconds: 2
+  max_hits_per_site: 5
+  max_locals_per_run: 20    # 每个站点每天最多新搜索多少个本地任务
+  max_new_per_run: 10
+  min_total_bytes: 20971520
+  min_largest_file_bytes: 1048576
+  mismatch_grace_seconds: 60
+  remove_on_mismatch: true  # 校验不到 100% 时只移除 qBittorrent 任务，不删除文件
+
+# 站点也可以在 Telegram 里添加：
+# /site add 站点id https://站点地址 显示名
+# /site cookie 站点id 从浏览器请求头复制的整段 Cookie
+sites:
+  - id: example
+    name: "示例站点"
+    type: nexusphp
+    url: "https://example.com"
+    # 浏览器登录站点后，从开发者工具的请求头里复制整段 Cookie。
+    cookie: ""
+    proxy: ""                # 某个站需要代理时再写，例如 "http://127.0.0.1:7890"
+    checkin:
+      enabled: true
+      method: GET
+      path: "/attendance.php"
+      # 如果站点走 ajax 签到，改成：
+      # method: POST
+      # path: "/ajax.php"
+      # body:
+      #   action: attendance
+    search:
+      enabled: false
+      path: "/torrents.php"
+      download_path: "/download.php?id={id}"
+      extra_params:
+        search_area: "0"
+        search_mode: "0"
+        notnewword: "1"
