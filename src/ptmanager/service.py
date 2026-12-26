@@ -440,7 +440,10 @@ def _update_job(
         notifier.send(result.message)
         _arm_restart(store, db, notifier, restart_requested, result)
     elif result.level in {"warn", "error"}:
-        notifier.emit([StepResult(result.level, result.message)])
+        if result.transient:
+            log.warning("定时检查更新遇到临时网络错误（已跳过告警）：%s", result.message)
+        else:
+            notifier.emit([StepResult(result.level, result.message)])
 
 
 def _arm_restart(

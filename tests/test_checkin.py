@@ -60,3 +60,20 @@ def test_checkin_sends_cookie_and_skips_empty_or_example(tmp_path):
     assert "示例站点" in text
     assert "未配置 Cookie" in text
     assert db.latest_checkins()["hd"]["status"] == "ok"
+
+
+def test_non_ascii_cookie_reports_clean_site_error_instead_of_crashing(tmp_path):
+    bad = SiteConfig(id="bad", name="坏Cookie站", url="https://pt.local", cookie="已填写")
+    good = SiteConfig(id="good", name="好站", url="https://pt.local", cookie="uid=2")
+    config = AppConfig(
+        data_dir=str(tmp_path),
+        sites=[bad, good],
+        checkin=CheckinConfig(pause_seconds=0),
+    )
+    db = Database(tmp_path / "pt.db")
+    client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text="签到成功")))
+    results = CheckinService(config, db, client_factory=lambda _site: client).run()
+    text = "\n".join(item.message for item in results)
+    assert "坏Cookie站：签到失败" in text
+    assert "非 ASCII" in text
+    assert "好站：签到成功" in text

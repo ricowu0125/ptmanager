@@ -342,3 +342,49 @@ def test_llm_intent_dispatch_and_site_url_normalization(tmp_path):
     assert dispatched == [("checkin", "audiences_me")]
     assert "观众：签到成功" in reply
     assert cookie not in reply
+
+
+def test_placeholder_echoes_from_llm_never_overwrite_existing_secrets_and_non_ascii_cookie_rejected(tmp_path):
+    store = _store(
+        tmp_path,
+        "qbittorrent:\n  url: http://127.0.0.1:6363\n  username: admin\n  password: real-qb-pass\n"
+        "tmdb:\n  api_key: real-tmdb-key\n"
+        "update:\n  token: real-gh-token\n",
+    )
+    # 模拟模型把当前配置摘要里的「已填写」「未设置」回填到 JSON 补丁里，新增第二个站点时绝不能覆盖旧密钥
+    reply = configure(
+        store,
+        "新增第二站 hdhome",
+        client=_Fake(
+            {
+                "qb_username": "未设置",
+                "qb_password": "已填写",
+                "tmdb_key": "已填写",
+                "llm_key": "使用环境变量",
+                "update_token": "***",
+                "sites": [
+                    {"id": "old", "name": "旧站", "url": "https://old.example", "cookie": "已填写"},
+                    {"id": "hdhome", "name": "HDHome", "url": "https://hdhome.org", "cookie": "uid=9; pass=abc"},
+                ],
+            }
+        ),
+    )
+    cfg = store.get()
+    assert cfg.qbittorrent.username == "admin"
+    assert cfg.qbittorrent.password == "real-qb-pass"
+    assert cfg.tmdb.api_key == "real-tmdb-key"
+    assert cfg.llm.api_key == "test-key"
+    assert cfg.update.token == "real-gh-token"
+    assert cfg.sites[0].cookie == "stored-cookie-value"
+    assert cfg.sites[1].cookie == "uid=9; pass=abc"
+    assert "hdhome" in reply
+
+    # 显式传入包含中文的非法 Cookie 应该被拒绝，不写入
+    bad_reply = configure(
+        store,
+        "更新 cookie",
+        client=_Fake({"sites": [{"id": "old", "cookie": "这是中文Cookie"}]}),
+    )
+    assert "没有写入" in bad_reply
+    assert "ASCII" in bad_reply
+    assert store.get().sites[0].cookie == "stored-cookie-value"

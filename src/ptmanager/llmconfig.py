@@ -26,11 +26,12 @@ class LlmError(RuntimeError):
 _SYSTEM = """你是 PT 管理机器人的智能理解与配置助手。用户发送的不是斜杠命令，请先判断用户的真实意图（可能是在配置站点/Cookie/qB/路径，也可能是在让你执行签到、查看状态、硬链接、整理裸视频、辅种、查看配置、更新代码、查看日志，或者纯粹咨询问题），并只返回一个 json 对象，不要使用 Markdown。
 规则：
 1. 绝对不要编造没有出现的 Cookie、密码、Key 或 Token；也不要截断、改写用户给的 Cookie，只需去掉开头可能附带的 "Cookie:" 标签。
-2. reply 里写一句简短中文反馈，不要在 reply 中重复任何 Cookie、密码、Key 或 Token。
-3. 没提到的字符串字段用空字符串 ""；没提到的布尔开关不要写或用 null。
-4. 不能修改 Telegram 机器人 token。
-5. 如果用户一次性给了多个站点（无论按行、按段落、表格、YAML 还是网址+Cookie），全部拆进 sites 数组；站点网址若带 /index.php、/torrents.php 等页面路径，请保留站点根地址（例如 https://audiences.me）。
-6. sites 每项的 id 只能用小写英文字母、数字、下划线或连字符（如 audiences、mteam、hdsky）；若无法确定 id 但有 url，就把 id 留空字符串，程序会自动按域名生成。若只是更新已有站点的 Cookie/开关，可填对应的 id 或与当前配置一致的站点 name。
+2. 只输出用户**本次消息明确提到要新增或修改**的字段和站点！不要把「当前配置摘要」里未改动的旧字段或旧站点抄回结果里，更**绝对不要**把摘要里的占位文字（如「已填写」「未填写」「未设置」「使用环境变量」）填进任何字段！
+3. reply 里写一句简短中文反馈，不要在 reply 中重复任何 Cookie、密码、Key 或 Token。
+4. 没提到的字符串字段用空字符串 ""；没提到的布尔开关不要写或用 null。
+5. 不能修改 Telegram 机器人 token。
+6. 如果用户一次性给了多个站点（无论按行、按段落、表格、YAML 还是网址+Cookie），全部拆进 sites 数组；站点网址若带 /index.php、/torrents.php 等页面路径，请保留站点根地址（例如 https://audiences.me）。
+7. sites 每项的 id 只能用小写英文字母、数字、下划线或连字符（如 audiences、mteam、hdsky）；若无法确定 id 但有 url，就把 id 留空字符串，程序会自动按域名生成。若只是更新已有站点的 Cookie/开关，可填对应的 id 或与当前配置一致的站点 name。
 
 json 字段：
 - intent：用户意图，必须是以下之一：
@@ -104,6 +105,32 @@ _BOOL_FIELDS = {
 }
 
 _SECRET_FIELDS = {"qb_password", "tmdb_key", "llm_key", "update_token"}
+_ASCII_SECRET_FIELDS = {"tmdb_key", "llm_key", "update_token"}
+_EMPTY_PLACEHOLDERS = {
+    "未设置",
+    "未填写",
+    "未配置",
+    "无",
+    "none",
+    "null",
+    "n/a",
+}
+_SECRET_PLACEHOLDERS = {
+    *_EMPTY_PLACEHOLDERS,
+    "已填写",
+    "已设置",
+    "已配置",
+    "已隐藏",
+    "已清空",
+    "使用环境变量",
+    "保持不变",
+    "不变",
+    "***",
+    "****",
+    "******",
+    "redacted",
+    "<redacted>",
+}
 
 
 class LlmClient:
@@ -316,8 +343,15 @@ def _normalize_fields(patch: dict) -> dict[str, str]:
         value = _text(patch.get(key))
         if not value:
             continue
+        if key in _SECRET_FIELDS:
+            if _is_secret_placeholder(value):
+                continue
+        elif _is_empty_placeholder(value):
+            continue
         if key in {"qb_password", "tmdb_key", "llm_key", "update_token", "qb_username"}:
             value = value.replace("\n", "").replace("\r", "").strip()
+        if key in _ASCII_SECRET_FIELDS and not value.isascii():
+            raise ValueError(f"{key} 包含非 ASCII 字符，请检查是否填写正确")
         if key == "qb_url":
             value = _with_scheme(value, "http://")
         elif key in {"http_proxy", "telegram_proxy"}:
@@ -372,7 +406,14 @@ def _normalize_sites(value: object) -> list[dict]:
         remove = _optional_bool(item.get("remove"))
         name = _text(item.get("name"))
         cookie = clean_cookie(item.get("cookie"))
-        proxy = _with_scheme(_text(item.get("proxy")), "http://")
+        if _is_secret_placeholder(cookie):
+            cookie = ""
+        if cookie and not cookie.isascii():
+            raise ValueError("站点 Cookie 包含中文或非 ASCII 字符，请重新复制浏览器请求头中的 Cookie")
+        proxy = _text(item.get("proxy"))
+        if _is_empty_placeholder(proxy):
+            proxy = ""
+        proxy = _with_scheme(proxy, "http://")
         checkin = _optional_bool(item.get("checkin"))
         search = _optional_bool(item.get("search"))
         checkin_method = _text(item.get("checkin_method")).upper()
@@ -743,6 +784,19 @@ def _optional_bool(value: object) -> bool | None:
     if text in {"off", "0", "false", "no", "关", "关闭"}:
         return False
     raise ValueError("开关只能是开或关")
+
+
+def _is_empty_placeholder(value: str) -> bool:
+    return value.strip().lower() in _EMPTY_PLACEHOLDERS
+
+
+def _is_secret_placeholder(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    if cleaned.lower() in _SECRET_PLACEHOLDERS:
+        return True
+    return set(cleaned) <= {"*", "•"}
 
 
 def _text(value: object) -> str:

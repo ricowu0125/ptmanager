@@ -109,10 +109,19 @@ class NexusPHPAdapter:
         self.http = http
 
     def _headers(self) -> dict[str, str]:
+        ua = self.site.user_agent or self.http.user_agent
+        cookie = self.site.cookie
+        referer = self.site.url + "/"
+        if cookie and not cookie.isascii():
+            raise SiteError(f"站点 {self.site.name} 的 Cookie 包含非 ASCII 字符（疑似被误填为占位文本），请重新发送正确的浏览器 Cookie")
+        if ua and not ua.isascii():
+            raise SiteError(f"站点 {self.site.name} 的 User-Agent 包含非 ASCII 字符")
+        if referer and not referer.isascii():
+            raise SiteError(f"站点 {self.site.name} 的地址包含非 ASCII 字符")
         return {
-            "User-Agent": self.site.user_agent or self.http.user_agent,
-            "Cookie": self.site.cookie,
-            "Referer": self.site.url + "/",
+            "User-Agent": ua,
+            "Cookie": cookie,
+            "Referer": referer,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         }

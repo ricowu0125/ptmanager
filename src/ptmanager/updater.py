@@ -26,7 +26,9 @@ _UPDATE_LOCK = threading.Lock()
 
 
 class UpdateError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class UpdateResult:
     message: str
     restart: bool = False
     root: str = ""
+    transient: bool = False
 
 
 def resolve_repository(config: AppConfig) -> str:
@@ -135,9 +138,13 @@ class Updater:
                 return self._run_github_http(Path(checkout), gh[0], gh[1], options.branch or "main")
             return self._run_git(repository)
         except UpdateError as exc:
-            return UpdateResult("error", redact(str(exc), self.config.update.token))
+            return UpdateResult(
+                "error",
+                redact(str(exc), self.config.update.token),
+                transient=exc.transient,
+            )
         except subprocess.TimeoutExpired:
-            return UpdateResult("error", "拉取超时")
+            return UpdateResult("error", "拉取超时", transient=True)
         except OSError as exc:
             return UpdateResult("error", redact(f"更新失败：{exc}", self.config.update.token))
         finally:
@@ -202,6 +209,8 @@ class Updater:
             raise UpdateError(f"找不到 GitHub 仓库或分支：{owner}/{repo}@{branch}")
         if response.status_code in {401, 403}:
             raise UpdateError(f"GitHub 接口拒绝访问（HTTP {response.status_code}）")
+        if response.status_code >= 500:
+            raise UpdateError(f"查询 GitHub 最新提交失败：HTTP {response.status_code}", transient=True)
         if response.status_code >= 400:
             raise UpdateError(f"查询 GitHub 最新提交失败：HTTP {response.status_code}")
         data = response.json()
@@ -217,6 +226,8 @@ class Updater:
         if self.config.update.token:
             headers["Authorization"] = f"Bearer {self.config.update.token}"
         response = self._http_get(url, headers=headers, timeout=45)
+        if response.status_code >= 500:
+            raise UpdateError(f"下载 GitHub 代码包失败：HTTP {response.status_code}", transient=True)
         if response.status_code >= 400:
             raise UpdateError(f"下载 GitHub 代码包失败：HTTP {response.status_code}")
         return response.content
@@ -225,21 +236,33 @@ class Updater:
         proxy = _git_proxy(self.config)
         attempts: list[str | None] = [proxy, None] if proxy else [None]
         last_exc: Exception | None = None
-        for active_proxy in attempts:
+        last_response: httpx.Response | None = None
+        for idx, active_proxy in enumerate(attempts):
             try:
                 with httpx.Client(
                     timeout=timeout,
                     follow_redirects=True,
-                    proxy=active_proxy or None,
+                    proxy=None if self._transport is not None else (active_proxy or None),
                     trust_env=False,
                     transport=self._transport,
                 ) as client:
-                    return client.get(url, headers=headers)
+                    response = client.get(url, headers=headers)
             except httpx.HTTPError as exc:
                 last_exc = exc
                 log.debug("HTTPS 请求失败 proxy=%s url=%s err=%s", active_proxy or "direct", url, exc)
                 continue
-        raise UpdateError(f"连接 GitHub 失败：{last_exc}")
+            if response.status_code >= 500 and idx + 1 < len(attempts):
+                log.debug(
+                    "HTTPS 响应 HTTP %d (proxy=%s)，切换下一链路重试",
+                    response.status_code,
+                    active_proxy or "direct",
+                )
+                last_response = response
+                continue
+            return response
+        if last_response is not None:
+            return last_response
+        raise UpdateError(f"连接 GitHub 失败：{last_exc}", transient=True)
 
     def _apply_tarball(self, root: Path, data: bytes, sha: str, subject: str) -> int:
         root.mkdir(parents=True, exist_ok=True)

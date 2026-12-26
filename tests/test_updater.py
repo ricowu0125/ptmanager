@@ -234,3 +234,49 @@ def test_restart_argv_puts_config_before_subcommand_and_update_lock_prevents_rac
         assert "正在检查或拉取更新" in busy.message
     finally:
         _UPDATE_LOCK.release()
+
+
+def test_github_updater_falls_back_from_504_and_marks_transient(tmp_path):
+    import httpx
+    from ptmanager.config import TelegramConfig
+
+    calls = {"n": 0}
+
+    def flaky_then_ok(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(504, text="Gateway Timeout")
+        return httpx.Response(
+            200,
+            json={"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "commit": {"message": "ok"}},
+        )
+
+    checkout = tmp_path / "opt-pt"
+    checkout.mkdir()
+    (checkout / ".ptmanager-release.json").write_text(
+        '{"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "subject": "ok"}',
+        encoding="utf-8",
+    )
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        telegram=TelegramConfig(proxy="http://192.168.1.4:1082"),
+        update=UpdateConfig(
+            enabled=True,
+            repository="https://github.com/ricowu0125/ptmanager.git",
+            branch="main",
+            checkout=str(checkout),
+        ),
+    )
+    res = Updater(config, transport=httpx.MockTransport(flaky_then_ok)).run()
+    assert calls["n"] == 2
+    assert res.level == "info"
+    assert "已经是最新版本" in res.message
+
+    # 全链路都 504 时标记 transient=True
+    always_504 = Updater(
+        config,
+        transport=httpx.MockTransport(lambda req: httpx.Response(504, text="Gateway Timeout")),
+    ).run()
+    assert always_504.level == "error"
+    assert always_504.transient is True
+    assert "504" in always_504.message
