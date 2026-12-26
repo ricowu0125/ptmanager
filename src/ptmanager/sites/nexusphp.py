@@ -98,14 +98,17 @@ def classify_checkin(
         return "failed", "站点要求验证码，这次签到需要在浏览器里手动完成"
     already = [*DEFAULT_ALREADY, *(already_keywords or [])]
     success = [*DEFAULT_SUCCESS, *(success_keywords or [])]
-    if _has_any(text, already):
-        return "already", _excerpt(text)
-    if _has_any(text, success):
-        return "ok", _excerpt(text)
+    matched_already = _first_match(text, already)
+    if matched_already:
+        return "already", _clean_checkin_excerpt(text, matched_already)
+    matched_success = _first_match(text, success)
+    if matched_success:
+        return "ok", _clean_checkin_excerpt(text, matched_success)
     if data is not None and _json_success(data) and not _has_any(text, ("失败", "错误", "error", "fail")):
         return "ok", _excerpt(text) or "签到接口返回成功"
-    if _has_any(text, ("失败", "错误")):
-        return "failed", _excerpt(text)
+    matched_fail = _first_match(text, ("失败", "错误"))
+    if matched_fail:
+        return "failed", _clean_checkin_excerpt(text, matched_fail)
     if not text:
         return "failed", "站点返回空内容"
     return "failed", "无法判断签到结果：" + _excerpt(text)
@@ -234,6 +237,13 @@ class NexusPHPAdapter:
                 response = client.get(url, headers=self._headers())
         except httpx.HTTPError as exc:
             raise SiteError(f"请求失败：{exc}") from exc
+        # 部分 NexusPHP 站点（如 audiences.me）已取消 /attendance.php，404 时自动改走首页模拟登录保活
+        if (
+            response.status_code == 404
+            and method == "GET"
+            and self.site.checkin.path.rstrip("/").lower() == "/attendance.php"
+        ):
+            return self._keepalive_home(client)
         text = decode_body(response.content, response.headers.get("content-type", ""))
         return classify_checkin(
             response.status_code,
@@ -242,6 +252,26 @@ class NexusPHPAdapter:
             already_keywords=self.site.checkin.already_keywords,
             success_keywords=self.site.checkin.success_keywords,
         )
+
+    def _keepalive_home(self, client: httpx.Client) -> tuple[str, str]:
+        home_url = _join(self.site.url, "/index.php")
+        try:
+            home = client.get(home_url, headers=self._headers())
+        except httpx.HTTPError as exc:
+            raise SiteError(f"首页保活请求失败：{exc}") from exc
+        if home.status_code >= 400:
+            return "failed", f"HTTP {home.status_code}"
+        final_url = str(home.url).lower()
+        if "login.php" in final_url or "takelogin" in final_url:
+            return "failed", "未登录，Cookie 无效或已过期"
+        html = decode_body(home.content, home.headers.get("content-type", ""))
+        text = html_to_text(html)
+        if _has_any(text, ("请先登录", "请登录", "未登录", "没有登录", "not logged in")):
+            return "failed", "未登录，Cookie 无效或已过期"
+        lowered_html = html.lower()
+        if any(marker in lowered_html for marker in ("logout.php", "userdetails.php", "usercp.php", "mybonus.php")):
+            return "ok", "已访问首页保活（该站点无独立签到页）"
+        return "failed", "无法确认登录状态（/attendance.php 返回 404）"
 
     def search(self, client: httpx.Client, query: str) -> list[SearchHit]:
         params = dict(self.site.search.extra_params)
@@ -312,9 +342,63 @@ def _json_success(data: dict) -> bool:
     return code in {0, 200, "0", "200"}
 
 
-def _has_any(text: str, words: tuple[str, ...] | list[str]) -> bool:
+def _first_match(text: str, words: tuple[str, ...] | list[str]) -> str | None:
     lowered = text.lower()
-    return any(word.lower() in lowered for word in words if word)
+    for word in words:
+        if word and word.lower() in lowered:
+            return word
+    return None
+
+
+def _has_any(text: str, words: tuple[str, ...] | list[str]) -> bool:
+    return _first_match(text, words) is not None
+
+
+def _clean_checkin_excerpt(text: str, anchor: str) -> str:
+    compact = re.sub(r"\s+", " ", text).strip()
+    if not compact:
+        return ""
+    pos = compact.lower().find(anchor.lower()) if anchor.isascii() else compact.find(anchor)
+    if pos < 0:
+        return _excerpt(compact)
+    # 向前只回溯到最近的分句符/常见前缀，避免把顶部导航栏或QQ群号带进来
+    left_window = compact[max(0, pos - 40) : pos]
+    start = pos - len(left_window)
+    for sep in ("抱歉 ", "提示：", "提示:", "。", "！", "!", "\n", "]", "】", "群:"):
+        cut = left_window.rfind(sep)
+        if cut >= 0:
+            candidate_start = (pos - len(left_window)) + cut + len(sep)
+            if candidate_start > start:
+                start = candidate_start
+    # 如果前面是类似 "815853113 您今天" 的数字/空格分隔，去掉前面的纯数字垃圾
+    prefix = compact[start:pos]
+    num_prefix = re.search(r"(?:^|\s)\d{5,}\s+", prefix)
+    if num_prefix:
+        start += num_prefix.end()
+
+    tail = compact[start : pos + 140]
+    # 向后截断在句尾或页脚/侧栏标记之前
+    stop = len(tail)
+    for stopper in ("(c)", "©", "Powered by", "[page created", "做种积分", "分享率", "上传量", "下载量"):
+        idx = tail.lower().find(stopper.lower()) if stopper.isascii() else tail.find(stopper)
+        if 0 < idx < stop:
+            stop = idx
+    segment = tail[:stop].strip()
+    # 优先截取到句号/感叹号为止（只要句号在命中关键词之后）
+    anchor_in_seg = (
+        segment.lower().find(anchor.lower()) if anchor.isascii() else segment.find(anchor)
+    )
+    if anchor_in_seg >= 0:
+        after_anchor = segment[anchor_in_seg + len(anchor) :]
+        sent_end = re.search(r"[。！!]", after_anchor)
+        if sent_end:
+            segment = segment[: anchor_in_seg + len(anchor) + sent_end.end()].strip()
+
+    # 若页面顶部用户栏带 "(签到已得70)" 而正文中没提到具体数值，简洁附上
+    bonus = re.search(r"签到已得\s*(\d+(?:\.\d+)?)", compact)
+    if bonus and bonus.group(1) not in segment:
+        segment = segment.rstrip("。") + f"（签到已得 {bonus.group(1)}）"
+    return segment[:140]
 
 
 def _excerpt(text: str) -> str:

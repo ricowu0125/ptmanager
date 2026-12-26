@@ -77,3 +77,50 @@ def test_non_ascii_cookie_reports_clean_site_error_instead_of_crashing(tmp_path)
     assert "坏Cookie站：签到失败" in text
     assert "非 ASCII" in text
     assert "好站：签到成功" in text
+
+
+def test_checkin_404_falls_back_to_homepage_keepalive_and_cleans_noisy_excerpt(tmp_path):
+    aud = SiteConfig(id="aud", name="观众", url="https://aud.local", cookie="uid=1")
+    expired = SiteConfig(id="exp", name="过期站", url="https://exp.local", cookie="uid=2")
+    hdh = SiteConfig(id="hdh", name="HDHome", url="https://hdh.local", cookie="uid=3")
+    config = AppConfig(
+        data_dir=str(tmp_path),
+        sites=[aud, expired, hdh],
+        checkin=CheckinConfig(pause_seconds=0),
+    )
+    db = Database(tmp_path / "pt.db")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        if host == "aud.local":
+            if path == "/attendance.php":
+                return httpx.Response(404, text="Not Found")
+            return httpx.Response(200, text='<a href="userdetails.php?id=1">me</a><a href="logout.php">out</a>')
+        if host == "exp.local":
+            if path == "/attendance.php":
+                return httpx.Response(404, text="Not Found")
+            return httpx.Response(
+                200,
+                text="请先登录",
+                request=httpx.Request("GET", "https://exp.local/login.php"),
+            )
+        return httpx.Response(
+            200,
+            text=(
+                "魔力值 [ 使用 ]: 1,123,231.1 (签到已得70) 做种积分： 1045123.7 分享率： 7.378 "
+                "会员交流四群:815853113 抱歉 您今天已经签到过了，请勿重复刷新。 "
+                "(c) HDHome 2014-2026 Powered by NexusPHP"
+            ),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = CheckinService(config, db, client_factory=lambda _site: client).run()
+    by_text = "\n".join(item.message for item in results)
+    assert "观众：签到成功。已访问首页保活（该站点无独立签到页）" in by_text
+    assert "过期站：签到失败。未登录，Cookie 无效或已过期" in by_text
+    hdh_line = next(item.message for item in results if item.message.startswith("HDHome："))
+    assert "您今天已经签到过了，请勿重复刷新" in hdh_line
+    assert "签到已得 70" in hdh_line
+    assert "做种积分" not in hdh_line
+    assert "Powered by" not in hdh_line
