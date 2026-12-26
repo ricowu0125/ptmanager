@@ -11,7 +11,7 @@ _PATTERNS = (
     (re.compile(r"bot\d+:[A-Za-z0-9_-]{16,}"), "bot***"),
     (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "sk-***"),
     (re.compile(r"(?:ghp|gho|github_pat)_[A-Za-z0-9_]{16,}"), "gh_***"),
-    (re.compile(r"(?i)(api_key=)[^&\s\"']+"), r"\1***"),
+    (re.compile(r"(?i)((?:api_key|token)=)[^&\s\"']+"), r"\1***"),
     (re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s\"']+"), r"\1***"),
     (re.compile(r"(?i)(cookie\s*:\s*)[^\r\n]+"), r"\1***"),
 )

@@ -16,6 +16,8 @@ services:
       TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
       PT_HTTP_PROXY: ${PT_HTTP_PROXY:-}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
+      ASSRT_TOKEN: ${ASSRT_TOKEN:-}
+      OPENSUBTITLES_API_KEY: ${OPENSUBTITLES_API_KEY:-}
     volumes:
       # 个人配置目录（不会上传 Git）
       - ./config:/config

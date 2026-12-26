@@ -22,6 +22,7 @@ from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
 from ptmanager.search import SearchService
 from ptmanager.service import run_service
+from ptmanager.subtitles import SubtitleService
 from ptmanager.textutil import human_bytes
 from ptmanager.tmdb import TmdbClient
 from ptmanager.ui import collect_download_progress
@@ -58,6 +59,10 @@ def main(argv: list[str] | None = None) -> int:
     dl_cmd.add_argument("--site", help="直接下载时的站点 id")
     dl_cmd.add_argument("--id", dest="torrent_id", help="直接下载时的种子 ID")
     commands.add_parser("progress", help="查看 qBittorrent 正在下载的任务进度")
+    sub_cmd = commands.add_parser("sub", help="检查并补齐硬链接媒体库中的中文字幕")
+    sub_cmd.add_argument("--dry-run", action="store_true", help="只扫描缺字幕影片，不下载")
+    sub_cmd.add_argument("--filter", default="", help="按片名关键词过滤")
+    sub_cmd.add_argument("--limit", type=int, default=30, help="本次最多补齐多少个视频")
     args = parser.parse_args(argv)
     config_path = Path(args.config).expanduser()
 
@@ -98,6 +103,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "progress":
             results = _progress(config)
+        elif args.cmd == "sub":
+            results = runner.run(
+                "subtitles",
+                lambda: _subtitles(config, query_filter=args.filter, dry_run=args.dry_run, limit=args.limit),
+            )
         else:
             parser.error(f"未知命令 {args.cmd}")
             return 2
@@ -167,7 +177,11 @@ def _library(config: AppConfig, *, dry_run: bool) -> list[StepResult]:
             wrapped_hashes: set[str] = set()
             if not dry_run:
                 layout_results, wrapped_hashes = DownloadLayoutService(config).run(qb, dry_run=False)
-            results, ready = LibraryService(config, client).run(
+            results, ready = LibraryService(
+                config,
+                client,
+                subtitles=SubtitleService(config),
+            ).run(
                 qb,
                 dry_run=dry_run,
                 retry_errors=True,
@@ -264,6 +278,17 @@ def _progress(config: AppConfig) -> list[StepResult]:
         speed = human_bytes(max(0, int(item.get("dlspeed") or 0)))
         results.append(StepResult("ok", f"《{item.get('name')}》 {pct:.1f}% ({speed}/s, {item.get('state')})"))
     return results
+
+
+def _subtitles(config: AppConfig, *, query_filter: str, dry_run: bool, limit: int) -> list[StepResult]:
+    if not config.hardlink.root:
+        return [StepResult("warn", "还没有配置硬链接目录")]
+    return SubtitleService(config).backfill_library(
+        Path(config.hardlink.root),
+        query_filter=query_filter,
+        dry_run=dry_run,
+        limit=limit,
+    )
 
 
 def _load_dotenv(config_path: Path) -> None:

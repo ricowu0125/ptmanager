@@ -232,6 +232,22 @@ class LibraryConfig(BaseModel):
         return value
 
 
+class SubtitlesConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: bool = True
+    skip_if_embedded: bool = True
+    prefer_bilingual: bool = True
+    assrt_token: str = ""
+    opensubtitles_api_key: str = ""
+
+    @field_validator("assrt_token", "opensubtitles_api_key", mode="before")
+    @classmethod
+    def clean_secret(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value).replace("\n", "").replace("\r", "").strip()
+
+
 class HardlinkConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     root: str = ""
@@ -356,6 +372,7 @@ class AppConfig(BaseModel):
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
     library: LibraryConfig = Field(default_factory=LibraryConfig)
+    subtitles: SubtitlesConfig = Field(default_factory=SubtitlesConfig)
     update: UpdateConfig = Field(default_factory=UpdateConfig)
     data_dir: str = "./data"
     http: HttpConfig = Field(default_factory=HttpConfig)
@@ -410,6 +427,18 @@ def _apply_env(config: AppConfig) -> AppConfig:
         env_tmdb = os.environ.get("TMDB_API_KEY", "").strip()
         if env_tmdb:
             updates["tmdb"] = config.tmdb.model_copy(update={"api_key": env_tmdb})
+
+    sub_updates: dict[str, object] = {}
+    if not config.subtitles.assrt_token:
+        env_assrt = os.environ.get("ASSRT_TOKEN", "").strip()
+        if env_assrt:
+            sub_updates["assrt_token"] = env_assrt
+    if not config.subtitles.opensubtitles_api_key:
+        env_os = os.environ.get("OPENSUBTITLES_API_KEY", "").strip()
+        if env_os:
+            sub_updates["opensubtitles_api_key"] = env_os
+    if sub_updates:
+        updates["subtitles"] = config.subtitles.model_copy(update=sub_updates)
 
     if not config.http.proxy:
         env_proxy = os.environ.get("PT_HTTP_PROXY", "").strip()

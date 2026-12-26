@@ -38,7 +38,8 @@ BOT_COMMANDS = [
     {"command": "search", "description": "搜索 PT 种子（/search 关键词，/search go 自动下）"},
     {"command": "dl", "description": "下载搜索结果并推送给 qB（如 /dl 1）"},
     {"command": "checkin", "description": "立即签到（可加站点 id）"},
-    {"command": "link", "description": "预览硬链接，/link go 执行并辅种"},
+    {"command": "link", "description": "预览硬链接，/link go 执行并补中文字幕"},
+    {"command": "sub", "description": "检查/补齐媒体库中文字幕（/sub go）"},
     {"command": "tidy", "description": "预览/整理下载目录裸视频文件（/tidy go）"},
     {"command": "reseed", "description": "预览辅种，/reseed go 执行"},
     {"command": "config", "description": "查看当前配置（密钥脱敏）"},
@@ -141,6 +142,8 @@ class TelegramBot:
                 "/s",
                 "/dl",
                 "/download",
+                "/sub",
+                "/subs",
             }
             if allowed and (not is_cmd or slow_cmd):
                 self._send_typing(config, chat_id)

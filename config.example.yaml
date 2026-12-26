@@ -33,6 +33,13 @@ llm:
 library:
   language: zh             # 目录名优先中文。可选 en
 
+subtitles:
+  enabled: true            # 硬链接入库时自动检测并补齐中文字幕（只写入硬链接目录，绝不动做种目录）
+  skip_if_embedded: true   # 已有内封或外挂中文字幕的影片自动跳过
+  prefer_bilingual: true   # 优先简体/中英双语字幕
+  assrt_token: ""          # 可选：伪射手（assrt.net）API Token，也可放环境变量 ASSRT_TOKEN
+  opensubtitles_api_key: "" # 可选：OpenSubtitles API Key，也可放环境变量 OPENSUBTITLES_API_KEY
+
 data_dir: "./data"
 
 http:

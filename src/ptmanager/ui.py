@@ -124,9 +124,10 @@ def render_help_card() -> BotReply:
             "• <code>/dl 1</code> 或 <code>/dl 1 3</code>：按编号下载；发 <code>/dl</code> 重看上次列表\n"
             "• <code>/progress</code>（简写 <code>/p</code>）：查看 qB 正在下载的任务进度与实时速度"
             "</blockquote>",
-            "<b>🔗 媒体库整理与入库</b>\n"
+            "<b>🔗 媒体库整理与字幕</b>\n"
             "<blockquote>"
-            "• <code>/link</code> / <code>/link go</code>：预览或执行 TMDB 中文硬链接（已有同 inode 自动跳过）\n"
+            "• <code>/link</code> / <code>/link go</code>：预览或执行 TMDB 中文硬链接（自动跳过已有 inode 并补中文字幕）\n"
+            "• <code>/sub</code> / <code>/sub go</code> [片名]：检查并补齐媒体库缺少中文字幕的影片\n"
             "• <code>/tidy</code> / <code>/tidy go</code>：整理下载目录裸视频并合并单集剧集文件夹\n"
             "• <code>/reseed</code> / <code>/reseed go</code>：预览或执行跨站自动辅种"
             "</blockquote>",
@@ -141,7 +142,7 @@ def render_help_card() -> BotReply:
     )
     buttons = (
         (("📊 运行状态", "act:status"), ("⬇️ 下载进度", "act:progress"), ("✅ 立即签到", "act:checkin")),
-        (("🔗 硬链接预览", "act:link_preview"), ("🧹 整理预览", "act:tidy_preview")),
+        (("🔗 硬链接预览", "act:link_preview"), ("💬 字幕检查", "act:sub_preview"), ("🧹 整理预览", "act:tidy_preview")),
         (("⚙️ 查看配置", "act:config"), ("🌐 站点状态", "act:sites")),
     )
     return BotReply(text=text, html=True, buttons=buttons)
@@ -203,8 +204,8 @@ def render_status_card(
 
     buttons = (
         (("⬇️ 下载进度", "act:progress"), ("✅ 立即签到", "act:checkin"), ("🔄 刷新", "act:status_refresh")),
-        (("🔗 硬链接预览", "act:link_preview"), ("🧹 整理预览", "act:tidy_preview"), ("⚙️ 配置", "act:config")),
-        (("⬆️ 检查更新", "act:update"),),
+        (("🔗 硬链接预览", "act:link_preview"), ("💬 字幕检查", "act:sub_preview"), ("🧹 整理预览", "act:tidy_preview")),
+        (("⚙️ 配置", "act:config"), ("⬆️ 检查更新", "act:update")),
     )
     return BotReply(text="\n\n".join(sections), html=True, buttons=buttons, edit_in_place=edit_in_place)
 
@@ -283,9 +284,18 @@ def render_config_card(config: AppConfig) -> BotReply:
     if config.reseed.watch_dir:
         qb_block.append(f"• 辅种监听目录：<code>{_e(config.reseed.watch_dir)}</code>")
 
+    sub = config.subtitles
+    sub_sources = ["迅雷(免Key)"]
+    if sub.assrt_token:
+        sub_sources.append("Assrt")
+    if sub.opensubtitles_api_key:
+        sub_sources.append("OpenSubtitles")
+    sub_state = f"🟢 {' / '.join(sub_sources)}" if sub.enabled else "⚪ 关闭"
+
     ai_block = [
         f"• 模型：<code>{_e(config.llm.model)}</code>（{llm_state}）",
         f"• TMDB Key：{tmdb_state}  ·  目录语言：<code>{lang}</code>",
+        f"• 中文字幕：{sub_state}（{'跳过内封' if sub.skip_if_embedded else '全部外挂'}）",
         f"• 允许用户：<code>{_e(users)}</code>",
     ]
     if config.http.proxy:

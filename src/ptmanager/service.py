@@ -35,6 +35,7 @@ from ptmanager.search import (
 )
 from ptmanager.sites.nexusphp import is_placeholder
 from ptmanager.store import ConfigStore
+from ptmanager.subtitles import SubtitleService
 from ptmanager.telegram import BotReply, ReplyPayload, TelegramBot
 from ptmanager.timeutil import now_text, today_text
 from ptmanager.tmdb import TmdbClient
@@ -146,7 +147,11 @@ def run_service(config_path: Path) -> None:
                     wrapped_hashes: set[str] = set()
                     if not dry_run:
                         layout_results, wrapped_hashes = DownloadLayoutService(current).run(qb, dry_run=False)
-                    results, ready = LibraryService(current, client).run(
+                    results, ready = LibraryService(
+                        current,
+                        client,
+                        subtitles=SubtitleService(current),
+                    ).run(
                         qb,
                         dry_run=dry_run,
                         retry_errors=retry_errors,
@@ -407,6 +412,54 @@ def run_service(config_path: Path) -> None:
             "正在后台跨站检索可辅种种子（已自动按体积初筛提速），扫描完成后会自动发结果卡片给你；期间可正常使用其他命令。",
         )
 
+    def subtitles_job(query_filter: str, *, dry_run: bool) -> list[StepResult]:
+        current = store.get()
+        root_text = current.hardlink.root
+        if not root_text:
+            return [StepResult("warn", "还没有配置硬链接目录，无法扫描媒体库字幕")]
+        return locked(
+            "subtitles",
+            lambda: SubtitleService(current).backfill_library(
+                Path(root_text),
+                query_filter=query_filter,
+                dry_run=dry_run,
+            ),
+        )
+
+    def subtitles_card(go: bool, query_filter: str = "") -> BotReply:
+        if "subtitles" in db.active_locks():
+            return render_notice_card("字幕任务运行中", "⏳", "上一轮中文字幕补齐还在后台进行中，完成后会自动推送结果。")
+        if not go:
+            notifier.send("💬 正在扫描媒体库字幕情况（检测内封/外挂中字），请稍候...")
+            results = subtitles_job(query_filter, dry_run=True)
+            has_missing = any(item.level == "ok" and "待补中文字幕" in item.message for item in results)
+            cb = f"act:sub_go:{query_filter[:40]}" if query_filter else "act:sub_go"
+            confirm = ("▶️ 一键补齐中文字幕", cb) if has_missing else None
+            title = f"中文字幕检查（{query_filter}）" if query_filter else "媒体库中文字幕检查"
+            return render_step_results(title, "💬", results, confirm_button=confirm)
+
+        def worker() -> None:
+            results = subtitles_job(query_filter, dry_run=False)
+            title = f"中文字幕补齐结果（{query_filter}）" if query_filter else "中文字幕补齐结果"
+            notifier.send(render_step_results(title, "💬", results))
+
+        threading.Thread(target=worker, name="ptmanager-subtitles-cmd", daemon=True).start()
+        scope = f"「{query_filter}」" if query_filter else "媒体库缺少中文字幕的影片"
+        return render_notice_card(
+            "已开始补齐中文字幕",
+            "💬",
+            f"正在后台为{scope}检索并下载 UTF-8 中文字幕（仅写入硬链接目录，不动做种目录），完成后会自动发送结果卡片。",
+        )
+
+    def subtitles_command(arg: str) -> BotReply:
+        tokens = arg.strip().split()
+        go = False
+        if tokens and tokens[0].lower() == "go":
+            go = True
+            tokens = tokens[1:]
+        query_filter = " ".join(tokens).strip()
+        return subtitles_card(go, query_filter)
+
     def checkin_card(site_id: str | None, *, announce: bool = False) -> BotReply:
         if announce:
             target = f"（{site_id}）" if site_id else "（全部站点并发）"
@@ -473,6 +526,12 @@ def run_service(config_path: Path) -> None:
             reply = link_card(False)
         elif intent == "link_go":
             reply = link_card(True)
+        elif intent == "sub_preview":
+            query = str(data.get("action_query") or "").strip()
+            reply = subtitles_card(False, query)
+        elif intent == "sub_go":
+            query = str(data.get("action_query") or "").strip()
+            reply = subtitles_card(True, query)
         elif intent == "tidy_preview":
             reply = tidy_card(False)
         elif intent == "tidy_go":
@@ -549,6 +608,12 @@ def run_service(config_path: Path) -> None:
             return link_card(False, announce=True)
         if cb_data == "act:link_go":
             return link_card(True, announce=True)
+        if cb_data == "act:sub_preview":
+            return subtitles_card(False)
+        if cb_data == "act:sub_go":
+            return subtitles_card(True)
+        if cb_data.startswith("act:sub_go:"):
+            return subtitles_card(True, cb_data[len("act:sub_go:") :].strip())
         if cb_data == "act:tidy_preview":
             return tidy_card(False, announce=True)
         if cb_data == "act:tidy_go":
@@ -584,6 +649,7 @@ def run_service(config_path: Path) -> None:
         search=search_command,
         download=download_command,
         progress=progress_card,
+        subtitles=subtitles_command,
         help_reply=render_help_card,
         config_reply=lambda: render_config_card(store.get()),
         sites_reply=lambda: render_sites_card(store.get()),

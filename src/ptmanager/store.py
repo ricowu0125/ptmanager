@@ -17,6 +17,8 @@ _SETTERS = {
     "qb_prefix": ("paths", "qb_prefix"),
     "hardlink_path": ("hardlink", "root"),
     "tmdb_key": ("tmdb", "api_key"),
+    "assrt_token": ("subtitles", "assrt_token"),
+    "opensubtitles_key": ("subtitles", "opensubtitles_api_key"),
 }
 
 
@@ -176,6 +178,7 @@ def describe_config(config: AppConfig) -> str:
         f"本机下载路径：{config.paths.local_prefix or '未设置'}",
         f"硬链接目录：{config.hardlink.root or '未设置'}",
         f"目录语言：{'中文' if config.library.language == 'zh' else '英文'}",
+        _describe_subtitles(config),
         f"TMDB Key：{'已填写' if config.tmdb.api_key else '未填写'}",
         _describe_llm(config),
         f"签到时间：{config.scheduler.checkin_cron}（{config.scheduler.timezone}）",
@@ -202,6 +205,19 @@ def _describe_llm(config: AppConfig) -> str:
     else:
         state = "未填写"
     return f"模型：{config.llm.model}，Key {state}"
+
+
+def _describe_subtitles(config: AppConfig) -> str:
+    sub = config.subtitles
+    if not sub.enabled:
+        return "中文字幕：关"
+    sources = ["迅雷(免Key)"]
+    if sub.assrt_token:
+        sources.append("Assrt(已填Token)")
+    if sub.opensubtitles_api_key:
+        sources.append("OpenSubtitles(已填Key)")
+    skip = "跳过已有内封" if sub.skip_if_embedded else "强制外挂"
+    return f"中文字幕：开（{' / '.join(sources)}，{skip}）"
 
 
 def format_update_interval(minutes: int) -> str:

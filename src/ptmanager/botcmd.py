@@ -13,7 +13,8 @@ HELP = """可用命令：
 /progress 查看 qB 正在下载的任务进度与速度（简写 /p）
 /checkin 立即签到，可加站点 id
 /link 预览硬链接
-/link go 执行硬链接，并接着辅种
+/link go 执行硬链接（自动补齐中文字幕并接着辅种）
+/sub 扫描媒体库缺少中文字幕的影片（/sub go 补齐，可加片名筛选）
 /tidy 预览下载目录裸视频文件整理
 /tidy go 整理下载目录裸视频文件（含 qB 已有任务与历史遗留文件）
 /reseed 预览辅种
@@ -27,7 +28,7 @@ HELP = """可用命令：
 /update 从 Git 仓库拉取新版本并热部署（无需重启 Docker）
 /logs 查看最近调试日志，可加行数如 /logs 50
 /set 项 值  修改配置并立即生效
-可设置：qb_url、download_path、qb_prefix、hardlink_path、tmdb_key
+可设置：qb_url、download_path、qb_prefix、hardlink_path、tmdb_key、assrt_token、opensubtitles_key
 /reload 重新读取配置文件
 
 最省事的用法：直接发一句话（如「搜一下哈利波特」「下载第 1 个」「搜一下沙丘2直接下到 qb」），或发一整段站点/路径配置（也支持 .txt/.yaml 文件），DeepSeek 会自动识别并执行。"""
@@ -53,6 +54,7 @@ class CommandActions:
     search: Callable[[str], Any] | None = None
     download: Callable[[str], Any] | None = None
     progress: Callable[[], Any] | None = None
+    subtitles: Callable[[str], Any] | None = None
     help_reply: Callable[[], Any] | None = None
     config_reply: Callable[[], Any] | None = None
     sites_reply: Callable[[], Any] | None = None
@@ -119,6 +121,10 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
         return actions.progress()
     if command == "checkin":
         return actions.checkin(arg or None)
+    if command in {"sub", "subs", "subtitle", "subtitles"}:
+        if actions.subtitles is None:
+            return "当前未启用字幕功能"
+        return actions.subtitles(arg)
     if command == "link":
         return actions.link(arg.lower() == "go")
     if command == "tidy":
@@ -130,12 +136,12 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
     if command == "set":
         key, _, value = arg.partition(" ")
         if not key or not value:
-            return "用法：/set 项 值\n项可以是 qb_url、download_path、qb_prefix、hardlink_path、tmdb_key"
+            return "用法：/set 项 值\n项可以是 qb_url、download_path、qb_prefix、hardlink_path、tmdb_key、assrt_token、opensubtitles_key"
         try:
             store.set_value(key, value)
         except (OSError, ValueError) as exc:
             return f"没有写入：{exc}"
-        shown = "已填写" if key == "tmdb_key" else value
+        shown = "已填写" if key in {"tmdb_key", "assrt_token", "opensubtitles_key"} else value
         return f"已更新 {key}：{shown}"
     return "没有这个命令。发送 /help 查看。"
 

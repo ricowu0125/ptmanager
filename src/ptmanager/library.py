@@ -37,9 +37,10 @@ class _Prepared:
 class LibraryService:
     """下载完成后，把已存在的文件硬链接到统一的中文目录。"""
 
-    def __init__(self, config: AppConfig, identifier):
+    def __init__(self, config: AppConfig, identifier, subtitles=None):
         self.config = config
         self.identifier = identifier
+        self.subtitles = subtitles
 
     def run(
         self,
@@ -197,6 +198,8 @@ class LibraryService:
             messages.append(StepResult("warn", f"《{name}》没有中文名，目录使用「{identity.title}」"))
         failed = False
         created_items: list[Path] = []
+        created_videos: list[tuple[Path, Path]] = []
+        bdmv_disc = is_bdmv([rel for _, rel, _ in prepared.files])
         for item in layout:
             src_key = _file_inode(item.src)
             if inodes is not None and src_key is not None and src_key in inodes:
@@ -209,6 +212,8 @@ class LibraryService:
                 break
             if status in {"created", "would_create"}:
                 created_items.append(item.dest)
+                if not bdmv_disc and item.dest.suffix.lower() in VIDEO_SUFFIXES:
+                    created_videos.append((item.src, item.dest))
             if status in {"created", "same"}:
                 record_inode(src_key)
         if created_items:
@@ -224,9 +229,43 @@ class LibraryService:
             self._mark(qb, infohash, ok=False, dry_run=dry_run)
             return "files", messages
         self._mark(qb, infohash, ok=True, dry_run=dry_run)
+        if not dry_run and self.subtitles is not None and self.config.subtitles.enabled and created_videos:
+            messages.extend(self._ensure_subtitles(identity, created_videos))
         if not messages:
             messages.append(StepResult("info", f"《{identity.title}》硬链接已存在"))
         return "ready", messages
+
+    def _ensure_subtitles(self, identity: Identity, videos: list[tuple[Path, Path]]) -> list[StepResult]:
+        downloaded: list[tuple[str, str]] = []
+        not_found = 0
+        for src, dest in videos:
+            try:
+                outcome = self.subtitles.ensure_for_video(
+                    dest,
+                    src_name=src.name,
+                    title=identity.title,
+                    year=identity.year,
+                    kind=identity.kind,
+                    dry_run=False,
+                )
+            except Exception as exc:
+                log.warning("《%s》自动下载字幕异常：%s", identity.title, exc)
+                continue
+            if outcome.status == "downloaded" and outcome.path is not None:
+                downloaded.append((outcome.path.name, outcome.provider))
+            elif outcome.status == "not_found":
+                not_found += 1
+        out: list[StepResult] = []
+        if len(downloaded) <= 6:
+            for fname, provider in downloaded:
+                out.append(StepResult("ok", f"中文字幕《{identity.title}》：{fname}（{provider}）"))
+        else:
+            out.append(StepResult("ok", f"中文字幕《{identity.title}》：已下载 {len(downloaded)} 集外挂中字"))
+        if not_found and not downloaded:
+            out.append(StepResult("info", f"中文字幕《{identity.title}》：暂未匹配到外挂中字（可稍后 /sub 补齐）"))
+        elif not_found:
+            out.append(StepResult("info", f"中文字幕《{identity.title}》：另有 {not_found} 集暂未匹配到外挂中字"))
+        return out
 
     def _prepare(self, qb, torrent: dict) -> _Prepared | str:
         infohash = str(torrent.get("hash") or "")

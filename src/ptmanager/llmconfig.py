@@ -43,6 +43,7 @@ json 字段：
   - "status"：查看当前运行状态 / qB / 签到与辅种状态
   - "checkin"：立即执行站点签到（若指定某站，把站点 id 或名称放进 action_site）
   - "link_preview"：预览硬链接；"link_go"：执行硬链接并辅种
+  - "sub_preview"：扫描媒体库里缺少中文字幕的影片（可选 action_query 按片名过滤）；"sub_go"：为缺少中文字幕的影片下载中文字幕（可选 action_query 按片名过滤）
   - "tidy_preview"：预览下载目录裸视频整理；"tidy_go"：执行裸视频整理
   - "reseed_preview"：预览辅种；"reseed_go"：执行辅种
   - "config_show"：查看当前配置；"sites_show"：查看站点和 Cookie 状态
@@ -52,7 +53,7 @@ json 字段：
   - "chat"：普通咨询、问答或信息不足需要追问
   （注：如果用户既给了配置又要求执行动作，如“加上站点 cookie 并马上签到”，请同时填写配置字段和对应 intent）
 - action_site：intent 为 checkin / search / download / search_download 时可选的目标站点 id/名称
-- action_query：intent 为 search / search_download 时的搜索关键词（去掉「帮我搜一下」「下到qb」等口语，只留片名/剧名/季集/清晰度等有效搜索词）
+- action_query：intent 为 search / search_download / sub_preview / sub_go 时的关键词（去掉「帮我搜一下」「下到qb」「补字幕」等口语，只留片名/剧名/季集/清晰度等有效词）
 - action_indices：intent 为 download 时的候选编号整数数组（例如 [1] 或 [1, 3]）
 - action_torrent_id：intent 为 download 时若用户直接给出了站点种子数字 ID 则填写
 - action_lines：intent 为 logs 时可选的行数（整数）
@@ -63,12 +64,12 @@ json 字段：
 - hardlink_path：硬链接媒体库根目录（如 /volume1/media）
 - mirror_root：辅种硬链接镜像目录（可选）
 - watch_dir：辅种种子监控目录（可选）
-- tmdb_key、llm_key：TMDB API Key、DeepSeek API Key
+- tmdb_key、llm_key、assrt_token、opensubtitles_key：TMDB API Key、DeepSeek API Key、伪射手 Assrt Token、OpenSubtitles API Key
 - http_proxy、telegram_proxy：通用代理、Telegram/TMDB 代理
 - language：目录语言（zh 或 en）
 - checkin_cron：5 段 cron 签到时间
 - update_repository、update_branch、update_token：Git 更新仓库、分支、Token
-- reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans、qb_no_auth：可选布尔开关
+- reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans、subtitles_enabled、subtitles_skip_embedded、qb_no_auth：可选布尔开关
 - sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。（注：所有已配置站点默认统一参与辅种和搜索，无需配置 search 开关。）
 
 示例：{"intent":"config","action_site":"","action_query":"","action_indices":[],"action_torrent_id":"","action_lines":0,"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
@@ -95,6 +96,8 @@ _FIELDS = {
     "watch_dir": ("reseed", "watch_dir"),
     "tmdb_key": ("tmdb", "api_key"),
     "llm_key": ("llm", "api_key"),
+    "assrt_token": ("subtitles", "assrt_token"),
+    "opensubtitles_key": ("subtitles", "opensubtitles_api_key"),
     "http_proxy": ("http", "proxy"),
     "telegram_proxy": ("telegram", "proxy"),
     "language": ("library", "language"),
@@ -109,10 +112,12 @@ _BOOL_FIELDS = {
     "update_enabled": ("update", "enabled"),
     "enforce_subfolder": ("qbittorrent", "enforce_subfolder"),
     "tidy_orphans": ("qbittorrent", "tidy_orphans"),
+    "subtitles_enabled": ("subtitles", "enabled"),
+    "subtitles_skip_embedded": ("subtitles", "skip_if_embedded"),
 }
 
-_SECRET_FIELDS = {"qb_password", "tmdb_key", "llm_key", "update_token"}
-_ASCII_SECRET_FIELDS = {"tmdb_key", "llm_key", "update_token"}
+_SECRET_FIELDS = {"qb_password", "tmdb_key", "llm_key", "update_token", "assrt_token", "opensubtitles_key"}
+_ASCII_SECRET_FIELDS = {"tmdb_key", "llm_key", "update_token", "assrt_token", "opensubtitles_key"}
 _EMPTY_PLACEHOLDERS = {
     "未设置",
     "未填写",
@@ -355,7 +360,7 @@ def _normalize_fields(patch: dict) -> dict[str, str]:
                 continue
         elif _is_empty_placeholder(value):
             continue
-        if key in {"qb_password", "tmdb_key", "llm_key", "update_token", "qb_username"}:
+        if key in {"qb_password", "tmdb_key", "llm_key", "update_token", "qb_username", "assrt_token", "opensubtitles_key"}:
             value = value.replace("\n", "").replace("\r", "").strip()
         if key in _ASCII_SECRET_FIELDS and not value.isascii():
             raise ValueError(f"{key} 包含非 ASCII 字符，请检查是否填写正确")
@@ -605,6 +610,16 @@ def _diff(before: AppConfig, after: AppConfig, secrets: list[str]) -> list[str]:
         lines.append(f"辅种监听目录：{show(after.reseed.watch_dir) or '未设置'}")
     if before.tmdb.api_key != after.tmdb.api_key:
         lines.append("TMDB Key：已填写" if after.tmdb.api_key else "TMDB Key：未填写")
+    if before.subtitles.enabled != after.subtitles.enabled:
+        lines.append("自动中文字幕：" + ("开" if after.subtitles.enabled else "关"))
+    if before.subtitles.skip_if_embedded != after.subtitles.skip_if_embedded:
+        lines.append("跳过已有内封中字：" + ("开" if after.subtitles.skip_if_embedded else "关"))
+    if before.subtitles.assrt_token != after.subtitles.assrt_token:
+        lines.append("Assrt 字幕 Token：已填写" if after.subtitles.assrt_token else "Assrt 字幕 Token：未填写")
+    if before.subtitles.opensubtitles_api_key != after.subtitles.opensubtitles_api_key:
+        lines.append(
+            "OpenSubtitles Key：已填写" if after.subtitles.opensubtitles_api_key else "OpenSubtitles Key：未填写"
+        )
     if before.llm.api_key != after.llm.api_key:
         lines.append("模型 Key：已填写" if after.llm.api_key else "模型 Key：未填写")
     if before.http.proxy != after.http.proxy:
@@ -660,6 +675,8 @@ def _known_secrets(config: AppConfig, patch: dict) -> list[str]:
         config.llm.api_key,
         os.environ.get("DEEPSEEK_API_KEY", ""),
         config.tmdb.api_key,
+        config.subtitles.assrt_token,
+        config.subtitles.opensubtitles_api_key,
         config.qbittorrent.password,
         config.update.token,
         config.telegram.token,

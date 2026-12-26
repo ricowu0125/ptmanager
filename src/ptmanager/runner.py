@@ -19,6 +19,7 @@ _KIND = {
     "promote": "校验",
     "search": "搜索",
     "download": "下载",
+    "subtitles": "字幕",
 }
 
 
