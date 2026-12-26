@@ -243,6 +243,8 @@ def test_github_updater_falls_back_from_504_and_marks_transient(tmp_path):
     calls = {"n": 0}
 
     def flaky_then_ok(request: httpx.Request) -> httpx.Response:
+        if "/info/refs" in str(request.url):
+            return httpx.Response(404)
         calls["n"] += 1
         if calls["n"] == 1:
             return httpx.Response(504, text="Gateway Timeout")
@@ -280,3 +282,45 @@ def test_github_updater_falls_back_from_504_and_marks_transient(tmp_path):
     assert always_504.level == "error"
     assert always_504.transient is True
     assert "504" in always_504.message
+
+
+def test_github_updater_prefers_real_time_info_refs_over_cached_api(tmp_path):
+    import httpx
+
+    api_calls = {"n": 0}
+    info_body = (
+        "001e# service=git-upload-pack\n"
+        "00000159bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb HEAD\x00multi_ack\n"
+        "003dbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/main\n"
+        "0000"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/info/refs" in url:
+            return httpx.Response(200, text=info_body)
+        if "api.github.com" in url:
+            api_calls["n"] += 1
+            return httpx.Response(403, text="rate limited")
+        return httpx.Response(404)
+
+    checkout = tmp_path / "opt-pt"
+    checkout.mkdir()
+    (checkout / ".ptmanager-release.json").write_text(
+        '{"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "subject": "already latest"}',
+        encoding="utf-8",
+    )
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        update=UpdateConfig(
+            enabled=True,
+            repository="https://github.com/ricowu0125/ptmanager.git",
+            branch="main",
+            checkout=str(checkout),
+        ),
+    )
+    res = Updater(config, transport=httpx.MockTransport(handler)).run()
+    assert res.level == "info"
+    assert "bbbbbbb" in res.message
+    assert "already latest" in res.message
+    assert api_calls["n"] == 0

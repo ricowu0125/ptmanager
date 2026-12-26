@@ -154,7 +154,8 @@ class Updater:
         if root.exists() and (root / ".git").exists() and self._dirty(root):
             raise UpdateError("代码目录有未提交的修改，已跳过自动更新")
         local = _local_sha(root)
-        remote, subject = self._github_head(owner, repo, branch)
+        local_subject = current_subject(root)
+        remote, subject = self._github_head(owner, repo, branch, local_sha=local, local_subject=local_subject)
         log.debug(
             "检查 GitHub 更新 root=%s repo=%s/%s branch=%s local=%s remote=%s running_from=%s",
             root,
@@ -195,7 +196,23 @@ class Updater:
             root=str(root),
         )
 
-    def _github_head(self, owner: str, repo: str, branch: str) -> tuple[str, str]:
+    def _github_head(
+        self,
+        owner: str,
+        repo: str,
+        branch: str,
+        *,
+        local_sha: str = "",
+        local_subject: str = "",
+    ) -> tuple[str, str]:
+        # 优先查 Git Smart HTTP info/refs：实时无 CDN 60s 缓存，也不消耗 api.github.com 匿名每小时 60 次配额
+        ref_sha = self._github_ref_sha(owner, repo, branch)
+        if ref_sha:
+            if local_sha and ref_sha == local_sha:
+                return ref_sha, local_subject
+            subject = self._github_commit_subject(owner, repo, ref_sha)
+            return ref_sha, subject
+
         url = f"https://api.github.com/repos/{owner}/{repo}/commits/{branch}"
         headers = {
             "Accept": "application/vnd.github+json",
@@ -219,6 +236,41 @@ class Updater:
         if not sha:
             raise UpdateError("GitHub 返回的提交信息无效")
         return sha, msg
+
+    def _github_ref_sha(self, owner: str, repo: str, branch: str) -> str:
+        url = f"https://github.com/{owner}/{repo}.git/info/refs?service=git-upload-pack"
+        headers = {
+            "User-Agent": "git/2.40",
+            "Cache-Control": "no-cache",
+        }
+        if self.config.update.token:
+            headers["Authorization"] = f"Bearer {self.config.update.token}"
+        try:
+            response = self._http_get(url, headers=headers, timeout=15)
+        except UpdateError:
+            return ""
+        if response.status_code != 200:
+            return ""
+        return _parse_info_refs_sha(response.text, branch)
+
+    def _github_commit_subject(self, owner: str, repo: str, sha: str) -> str:
+        url = f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": self.config.http.user_agent,
+        }
+        if self.config.update.token:
+            headers["Authorization"] = f"Bearer {self.config.update.token}"
+        try:
+            response = self._http_get(url, headers=headers, timeout=10)
+            if response.status_code != 200:
+                return ""
+            data = response.json()
+            if isinstance(data, dict):
+                return str(((data.get("commit") or {}).get("message") or "")).splitlines()[0].strip()
+        except Exception:
+            return ""
+        return ""
 
     def _github_tarball(self, owner: str, repo: str, ref: str) -> bytes:
         url = f"https://codeload.github.com/{owner}/{repo}/tar.gz/{ref}"
@@ -549,6 +601,19 @@ def _read_release_meta(root: Path) -> dict | None:
 
 def _git_proxy(config: AppConfig) -> str:
     return (config.http.proxy or config.telegram.proxy or "").strip()
+
+
+def _parse_info_refs_sha(body: str, branch: str) -> str:
+    if branch:
+        match = re.search(
+            rf"([0-9a-f]{{40}})\s+refs/heads/{re.escape(branch)}(?:\x00|\r?\n|$)",
+            body,
+            re.IGNORECASE,
+        )
+        if match:
+            return match.group(1).lower()
+    head = re.search(r"([0-9a-f]{40})\s+HEAD(?:\x00|\r?\n|$)", body, re.IGNORECASE)
+    return head.group(1).lower() if head else ""
 
 
 def _uses_http_remote(config: AppConfig, args: tuple[str, ...]) -> bool:
