@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from ptmanager.store import ConfigStore, describe_config, describe_sites
 
@@ -42,17 +42,20 @@ _SITE_USAGE = """用法：
 
 @dataclass
 class CommandActions:
-    status: Callable[[], str]
-    checkin: Callable[[str | None], str]
-    link: Callable[[bool], str]
-    reseed: Callable[[bool], str]
-    reload: Callable[[], str]
-    update: Callable[[], str]
-    configure: Callable[[str], str]
-    tidy: Callable[[bool], str] | None = None
-    logs: Callable[[int], str] | None = None
-    search: Callable[[str], str] | None = None
-    download: Callable[[str], str] | None = None
+    status: Callable[[], Any]
+    checkin: Callable[[str | None], Any]
+    link: Callable[[bool], Any]
+    reseed: Callable[[bool], Any]
+    reload: Callable[[], Any]
+    update: Callable[[], Any]
+    configure: Callable[[str], Any]
+    tidy: Callable[[bool], Any] | None = None
+    logs: Callable[[int], Any] | None = None
+    search: Callable[[str], Any] | None = None
+    download: Callable[[str], Any] | None = None
+    help_reply: Callable[[], Any] | None = None
+    config_reply: Callable[[], Any] | None = None
+    sites_reply: Callable[[], Any] | None = None
 
 
 def parse_command(text: str) -> tuple[str, str]:
@@ -66,7 +69,7 @@ def parse_command(text: str) -> tuple[str, str]:
     return name, rest.strip()
 
 
-def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions) -> str:
+def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions) -> Any:
     config = store.get()
     if not config.telegram.allowed_user_ids:
         return f"还没有允许操作的用户。你的 Telegram ID 是 {user_id}，把它写进 telegram.allowed_user_ids 或环境变量 TELEGRAM_ALLOWED_USER_IDS。"
@@ -75,20 +78,20 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
     stripped = text.strip()
     if not stripped.startswith("/"):
         if not stripped:
-            return HELP
+            return actions.help_reply() if actions.help_reply else HELP
         try:
             return actions.configure(stripped)
         except Exception:
             return "没有写入：配置解析失败"
     command, arg = parse_command(text)
     if command in {"", "start", "help"}:
-        return HELP
+        return actions.help_reply() if actions.help_reply else HELP
     if command == "status":
         return actions.status()
     if command == "config":
-        return describe_config(store.get())
+        return actions.config_reply() if actions.config_reply else describe_config(store.get())
     if command == "sites":
-        return describe_sites(store.get())
+        return actions.sites_reply() if actions.sites_reply else describe_sites(store.get())
     if command == "site":
         return _site_command(store, arg)
     if command == "reload":

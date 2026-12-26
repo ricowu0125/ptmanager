@@ -32,6 +32,8 @@ class SearchService:
         self.config = config
         self.db = db
         self._adapter_factory = adapter_factory
+        self.last_total_found = 0
+        self.last_picked_indices: list[int] = []
 
     def search(
         self,
@@ -82,10 +84,12 @@ class SearchService:
                 collected.append(hit)
 
         if not collected:
+            self.last_total_found = 0
             if notes:
                 return [], [*notes, StepResult("info", f"没有搜到「{cleaned}」相关种子")]
             return [], [StepResult("info", f"没有搜到「{cleaned}」相关种子")]
 
+        self.last_total_found = len(collected)
         ranked = _rank_hits(collected)
         cached = ranked[: max(limit, _MAX_CACHE)]
         self.db.save_search_results(cleaned, cached, now_text(self.config.scheduler.timezone))
@@ -156,6 +160,7 @@ class SearchService:
             return search_results
         notes = [item for item in search_results if item.level == "warn"]
         picked_indices = _pick_best_indices(hits, max(1, min(count, 5)))
+        self.last_picked_indices = list(picked_indices)
         pushed = self.download_by_indices(qb, picked_indices)
         alternatives = [
             (idx, hits[idx - 1])
@@ -342,6 +347,19 @@ def _rank_hits(hits: list[SearchHit]) -> list[SearchHit]:
         reverse=True,
     )
     return [item for _, item in indexed]
+
+
+def pick_best_cached_index(rows: list[dict]) -> int | None:
+    if not rows:
+        return None
+    hits = [_row_to_hit(row) for row in rows]
+    picked = _pick_best_indices(hits, 1)
+    if not picked:
+        return None
+    chosen = picked[0] - 1
+    if 0 <= chosen < len(rows):
+        return int(rows[chosen]["idx"])
+    return None
 
 
 def _pick_best_indices(hits: list[SearchHit], count: int) -> list[int]:

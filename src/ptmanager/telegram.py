@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,6 +15,22 @@ log = logging.getLogger("ptmanager.telegram")
 _MAX_MESSAGE_LEN = 3800
 _MAX_DOC_BYTES = 64 * 1024
 _TEXT_DOC_SUFFIXES = {".txt", ".yaml", ".yml", ".json", ".conf", ".ini", ".cfg", ".md"}
+
+
+@dataclass(frozen=True)
+class BotReply:
+    """结构化 Telegram 回复，支持 HTML 排版、内联按钮与原位编辑翻页。"""
+
+    text: str
+    html: bool = False
+    buttons: tuple[tuple[tuple[str, str], ...], ...] = ()
+    edit_in_place: bool = False
+
+    def __bool__(self) -> bool:
+        return bool(self.text.strip())
+
+
+ReplyPayload = str | BotReply
 
 BOT_COMMANDS = [
     {"command": "status", "description": "查看 qB、签到和辅种状态"},
@@ -55,7 +73,13 @@ class TelegramBot:
             log.warning("Telegram 注册菜单命令失败：%s", exc)
             return False
 
-    def poll_once(self, on_text: Callable[[int, str], str], *, timeout: int = 25) -> None:
+    def poll_once(
+        self,
+        on_text: Callable[[int, str], ReplyPayload],
+        *,
+        on_callback: Callable[[int, str], ReplyPayload] | None = None,
+        timeout: int = 25,
+    ) -> None:
         config = self.get_config()
         token = config.telegram.token
         if not token:
@@ -80,6 +104,10 @@ class TelegramBot:
             if update_id >= self._offset:
                 self._offset = update_id + 1
                 _save_offset(self._offset_path, self._offset)
+            callback = update.get("callback_query")
+            if isinstance(callback, dict):
+                self._handle_callback(config, callback, update_id, on_callback)
+                continue
             message = update.get("message") or update.get("edited_message") or {}
             if not isinstance(message, dict):
                 continue
@@ -118,28 +146,121 @@ class TelegramBot:
             reply = on_text(user_id, text)
             if reply:
                 ok = self.send(reply, chat_id=chat_id)
-                log.debug("已回复 user_id=%d len=%d ok=%s", user_id, len(reply), ok)
+                reply_len = len(reply.text) if isinstance(reply, BotReply) else len(reply)
+                log.debug("已回复 user_id=%d len=%d ok=%s", user_id, reply_len, ok)
 
-    def send(self, text: str, chat_id: int | None = None) -> bool:
+    def send(self, message: ReplyPayload, chat_id: int | None = None) -> bool:
         config = self.get_config()
-        if not config.telegram.token or not text.strip():
+        reply = message if isinstance(message, BotReply) else BotReply(str(message))
+        if not config.telegram.token or not reply.text.strip():
             return False
         targets = [chat_id] if chat_id is not None else list(config.telegram.allowed_user_ids)
-        chunks = split_chunks(text, _MAX_MESSAGE_LEN)
+        chunks = split_html_chunks(reply.text, _MAX_MESSAGE_LEN) if reply.html else split_chunks(reply.text, _MAX_MESSAGE_LEN)
+        markup = _inline_markup(reply.buttons)
         ok = True
         for target in targets:
-            for chunk in chunks:
+            for idx, chunk in enumerate(chunks):
+                payload: dict[str, object] = {"chat_id": target, "text": chunk}
+                if reply.html:
+                    payload["parse_mode"] = "HTML"
+                    payload["disable_web_page_preview"] = True
+                if markup and idx == len(chunks) - 1:
+                    payload["reply_markup"] = markup
                 try:
-                    self._call(
-                        config,
-                        "sendMessage",
-                        {"chat_id": target, "text": chunk},
-                        timeout=20,
-                    )
+                    self._call(config, "sendMessage", payload, timeout=20)
                 except httpx.HTTPError as exc:
+                    if reply.html:
+                        log.warning("Telegram HTML 发送失败，回退纯文本重试：%s", exc)
+                        plain_payload: dict[str, object] = {"chat_id": target, "text": _strip_html(chunk)}
+                        if markup and idx == len(chunks) - 1:
+                            plain_payload["reply_markup"] = markup
+                        try:
+                            self._call(config, "sendMessage", plain_payload, timeout=20)
+                            continue
+                        except httpx.HTTPError as fallback_exc:
+                            ok = False
+                            log.warning("Telegram 纯文本回退发送仍失败：%s", fallback_exc)
+                            continue
                     ok = False
                     log.warning("Telegram 发送失败：%s", exc)
         return ok
+
+    def edit_message(self, message: ReplyPayload, *, chat_id: int, message_id: int) -> bool:
+        config = self.get_config()
+        reply = message if isinstance(message, BotReply) else BotReply(str(message))
+        if not config.telegram.token or not reply.text.strip():
+            return False
+        if len(reply.text) > _MAX_MESSAGE_LEN:
+            return self.send(reply, chat_id=chat_id)
+        payload: dict[str, object] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": reply.text,
+        }
+        if reply.html:
+            payload["parse_mode"] = "HTML"
+            payload["disable_web_page_preview"] = True
+        markup = _inline_markup(reply.buttons)
+        if markup:
+            payload["reply_markup"] = markup
+        try:
+            self._call(config, "editMessageText", payload, timeout=20)
+            return True
+        except httpx.HTTPError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            log.debug("editMessageText 失败，改为发送新消息：%s", exc)
+            return self.send(reply, chat_id=chat_id)
+
+    def _handle_callback(
+        self,
+        config: AppConfig,
+        callback: dict,
+        update_id: int,
+        on_callback: Callable[[int, str], ReplyPayload] | None,
+    ) -> None:
+        cb_id = str(callback.get("id") or "")
+        user = callback.get("from") or {}
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        if "id" not in user or "id" not in chat:
+            return
+        user_id = int(user["id"])
+        chat_id = int(chat["id"])
+        message_id = int(message.get("message_id") or 0)
+        cb_data = str(callback.get("data") or "").strip()
+        allowed = user_id in config.telegram.allowed_user_ids
+        log.info(
+            "收到 Telegram 按钮回调 update_id=%d user_id=%d allowed=%s data=%s",
+            update_id,
+            user_id,
+            allowed,
+            cb_data[:48],
+        )
+        if not allowed:
+            return
+        if cb_id:
+            self._answer_callback(config, cb_id)
+        if on_callback is None or not cb_data:
+            return
+        if not cb_data.startswith("sp:"):
+            self._send_typing(config, chat_id)
+        reply = on_callback(user_id, cb_data)
+        if not reply:
+            return
+        if isinstance(reply, BotReply) and reply.edit_in_place and message_id:
+            self.edit_message(reply, chat_id=chat_id, message_id=message_id)
+        else:
+            self.send(reply, chat_id=chat_id)
+
+    def _answer_callback(self, config: AppConfig, callback_id: str, text: str = "") -> None:
+        payload: dict[str, object] = {"callback_query_id": callback_id}
+        if text:
+            payload["text"] = text
+        try:
+            self._call(config, "answerCallbackQuery", payload, timeout=10)
+        except httpx.HTTPError:
+            return
 
     def _extract_text(self, config: AppConfig, message: dict, user_id: int) -> str:
         text = str(message.get("text") or message.get("caption") or "").strip()
@@ -186,11 +307,65 @@ class TelegramBot:
         url = f"https://api.telegram.org/bot{config.telegram.token}/{method}"
         with httpx.Client(timeout=timeout, proxy=proxy, trust_env=False, transport=self._transport) as client:
             response = client.post(url, json=payload)
-        response.raise_for_status()
+        if response.status_code >= 400:
+            desc = ""
+            try:
+                body = response.json()
+                if isinstance(body, dict) and body.get("description"):
+                    desc = str(body["description"])
+            except Exception:
+                pass
+            if desc:
+                raise httpx.HTTPError(f"HTTP {response.status_code}: {desc}")
+            response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict) or not data.get("ok"):
-            raise httpx.HTTPError(f"Telegram {method} 返回异常")
+            desc = str(data.get("description") or "返回异常") if isinstance(data, dict) else "返回异常"
+            raise httpx.HTTPError(f"Telegram {method} {desc}")
         return data
+
+
+def split_html_chunks(text: str, limit: int = _MAX_MESSAGE_LEN) -> list[str]:
+    """按空行段落边界拆分 HTML 卡片，避免把 <blockquote>/<b> 标签从中间切裂。"""
+    if len(text) <= limit:
+        return [text]
+    blocks = text.split("\n\n")
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for block in blocks:
+        addition = len(block) + (2 if current else 0)
+        if len(block) > limit:
+            if current:
+                chunks.append("\n\n".join(current))
+                current = []
+                size = 0
+            chunks.extend(split_chunks(_strip_html(block), limit))
+            continue
+        if size + addition > limit and current:
+            chunks.append("\n\n".join(current))
+            current = [block]
+            size = len(block)
+        else:
+            current.append(block)
+            size += addition
+    if current:
+        chunks.append("\n\n".join(current))
+    return [item for item in chunks if item.strip()]
+
+
+def _inline_markup(buttons: tuple[tuple[tuple[str, str], ...], ...]) -> dict | None:
+    rows = [
+        [{"text": label, "callback_data": cb} for label, cb in row if label and cb]
+        for row in buttons
+    ]
+    rows = [row for row in rows if row]
+    return {"inline_keyboard": rows} if rows else None
+
+
+def _strip_html(text: str) -> str:
+    plain = re.sub(r"<[^>]+>", "", text)
+    return plain.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&quot;", '"')
 
 
 def split_chunks(text: str, limit: int = _MAX_MESSAGE_LEN) -> list[str]:

@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from ptmanager.botcmd import HELP, CommandActions, execute
+from ptmanager.botcmd import CommandActions, execute
 from ptmanager.checkin import CheckinService
 from ptmanager.config import AppConfig
 from ptmanager.db import Database
@@ -26,12 +26,29 @@ from ptmanager.paths import in_download_dir, split_tags
 from ptmanager.qbittorrent import QbError, open_qb
 from ptmanager.reseed import ReseedService
 from ptmanager.runner import BusyError, Runner
-from ptmanager.search import SearchService, parse_download_args, parse_download_indices, parse_search_args
+from ptmanager.search import (
+    SearchService,
+    parse_download_args,
+    parse_download_indices,
+    parse_search_args,
+    pick_best_cached_index,
+)
 from ptmanager.sites.nexusphp import is_placeholder
-from ptmanager.store import ConfigStore, describe_config, describe_sites
-from ptmanager.telegram import TelegramBot
+from ptmanager.store import ConfigStore
+from ptmanager.telegram import BotReply, ReplyPayload, TelegramBot
 from ptmanager.timeutil import today_text
 from ptmanager.tmdb import TmdbClient
+from ptmanager.ui import (
+    render_config_card,
+    render_download_results,
+    render_help_card,
+    render_logs_card,
+    render_notice_card,
+    render_search_page,
+    render_sites_card,
+    render_status_card,
+    render_step_results,
+)
 from ptmanager.updater import UpdateResult, Updater, current_revision, current_subject, pythonpath_for, restart_process
 
 log = logging.getLogger("ptmanager")
@@ -42,8 +59,8 @@ class Notifier:
         self.bot = bot
         self._seen: deque[str] = deque(maxlen=400)
 
-    def emit(self, results: list[StepResult], *, always: bool = False) -> None:
-        lines: list[str] = []
+    def emit(self, results: list[StepResult], *, always: bool = False, title: str = "", icon: str = "📣") -> None:
+        picked: list[StepResult] = []
         for item in results:
             if not always and item.level == "info":
                 continue
@@ -51,11 +68,14 @@ class Notifier:
                 continue
             if item.level != "info":
                 self._seen.append(item.message)
-            lines.append(item.message)
-        if lines:
-            self.bot.send("\n".join(lines[:40]))
+            picked.append(item)
+        if picked:
+            if title:
+                self.bot.send(render_step_results(title, icon, picked))
+            else:
+                self.bot.send(render_step_results("后台任务通知", icon, picked))
 
-    def send(self, text: str) -> None:
+    def send(self, text: ReplyPayload) -> None:
         self.bot.send(text)
 
 
@@ -164,12 +184,14 @@ def run_service(config_path: Path) -> None:
 
         return locked("promote", work)
 
-    def status_text() -> str:
+    def status_card(*, edit_in_place: bool = False) -> BotReply:
         current = store.get()
+        qb_version: str | None = None
+        qb_error: str | None = None
+        pending = 0
         try:
             with open_qb(current, timeout=5) as qb:
-                version = qb.version()
-                pending = 0
+                qb_version = qb.version()
                 for torrent in qb.torrents("completed"):
                     if not in_download_dir(
                         str(torrent.get("save_path") or ""),
@@ -181,68 +203,99 @@ def run_service(config_path: Path) -> None:
                     if RESEED_TAG in tags or HARDLINK_TAG in tags:
                         continue
                     pending += 1
-                qb_line = f"qB {version}，已完成但未硬链接 {pending} 个"
         except QbError as exc:
-            qb_line = str(exc)
-        lines = [qb_line, describe_config(current), ""]
+            qb_error = str(exc)
         latest = db.latest_checkins()
-        if not current.sites:
-            lines.append("还没有站点")
-        for site in current.sites:
-            last = latest.get(site.id)
-            if last:
-                lines.append(f"签到 {site.name}：{last['created_at']} {last['message']}")
-            else:
-                lines.append(f"签到 {site.name}：还没有记录")
-        waiting = db.reseed_by_status(("added", "checking"))
-        lines.append(f"等待校验的辅种：{len(waiting)}")
-        return "\n".join(lines)
+        waiting = len(db.reseed_by_status(("added", "checking")))
+        return render_status_card(
+            current,
+            qb_version=qb_version,
+            qb_error=qb_error,
+            pending_link=pending,
+            waiting_reseed=waiting,
+            latest_checkins=latest,
+            edit_in_place=edit_in_place,
+        )
 
-    def manual_reload() -> str:
+    def manual_reload() -> BotReply:
         applied, error = store.force_reload()
         if error:
-            return error
+            return render_notice_card("配置重载失败", "❌", error)
         if applied:
             apply_jobs()
-            return "配置已重新加载"
-        return "配置文件没有变化"
+            return render_notice_card("配置已重新加载", "✅", "已应用最新配置并刷新定时任务。")
+        return render_notice_card("配置无变化", "ℹ️", "配置文件自上次加载以来没有改动。")
 
-    def search_pt(query: str, *, site_id: str | None = None, auto_download: bool = False) -> list[StepResult]:
+    def search_card(query: str, *, site_id: str | None = None, auto_download: bool = False) -> BotReply:
         current = store.get()
         resolved_site = _resolve_site_id(current, site_id) if site_id else None
+        meta: dict[str, object] = {"total": 0, "picked": []}
 
         def work() -> list[StepResult]:
             service = SearchService(current, db)
             if not auto_download:
                 _hits, results = service.search(query, site_id=resolved_site)
+                meta["total"] = service.last_total_found
                 return results
             try:
                 with open_qb(current) as qb:
-                    return service.search_and_download(qb, query, site_id=resolved_site)
+                    results = service.search_and_download(qb, query, site_id=resolved_site)
+                    meta["total"] = service.last_total_found
+                    meta["picked"] = list(service.last_picked_indices)
+                    return results
             except QbError as exc:
                 return [StepResult("error", str(exc))]
 
-        return locked("search", work)
+        results = locked("search", work)
+        warnings = [item.message for item in results if item.level == "warn"]
+        errors = [item.message for item in results if item.level == "error"]
+        if not auto_download:
+            if errors:
+                return render_step_results(f"搜索「{query}」失败", "❌", results)
+            rows = db.list_search_results()
+            total_found = int(meta["total"]) if isinstance(meta["total"], int) else 0
+            if not rows or total_found == 0:
+                return render_search_page(query, [], warnings=warnings)
+            return render_search_page(query, rows, total_found=total_found, page=1, warnings=warnings)
 
-    def download_pt(
+        # 一键搜索并自动下载：保留推送结果卡片，并把其他候选做成可点击按钮
+        core_results = [
+            item
+            for item in results
+            if not (item.level == "info" and item.message.startswith("其他候选"))
+        ]
+        picked_set = set(meta["picked"]) if isinstance(meta["picked"], list) else set()
+        rows = db.list_search_results()
+        alternatives = [row for row in rows[:5] if int(row["idx"]) not in picked_set] if picked_set else []
+        return render_download_results(core_results or results, alternatives=alternatives)
+
+    def download_card(
         *,
         indices: list[int] | None = None,
         site_id: str | None = None,
         torrent_id: str | None = None,
-    ) -> list[StepResult]:
+    ) -> BotReply:
         current = store.get()
-        service = SearchService(current, db)
         if not indices and not torrent_id:
-            return service.show_cached()
+            rows = db.list_search_results()
+            if not rows:
+                return render_notice_card(
+                    "暂无搜索缓存",
+                    "🔍",
+                    "还没有搜索记录。先发 /search 关键词，或直接说「帮我搜一下哈利波特」。",
+                )
+            query = str(rows[0].get("query") or "")
+            return render_search_page(query, rows, page=1)
         resolved_site = _resolve_site_id(current, site_id) if site_id else None
         if torrent_id and not resolved_site:
             candidates = [s for s in current.sites if s.cookie and not is_placeholder(s.url)]
             if len(candidates) == 1:
                 resolved_site = candidates[0].id
             else:
-                return [StepResult("warn", "请同时指定站点 id，例如：/dl 站点id 种子id")]
+                return render_notice_card("请指定站点", "⚠️", "当前配置了多个站点，请同时指定站点 id，例如：/dl 站点id 种子id")
 
         def work() -> list[StepResult]:
+            service = SearchService(current, db)
             try:
                 with open_qb(current) as qb:
                     if resolved_site and torrent_id:
@@ -251,48 +304,85 @@ def run_service(config_path: Path) -> None:
             except QbError as exc:
                 return [StepResult("error", str(exc))]
 
-        return locked("download", work)
+        return render_download_results(locked("download", work))
 
-    def search_command(arg: str) -> str:
+    def search_command(arg: str) -> BotReply:
         query, site_id, auto_download = parse_search_args(arg)
         if not query:
-            return "用法：/search 关键词（可加 @站点id 指定站点，或 /search go 关键词 搜索并直接下载到 qB）"
+            return render_notice_card(
+                "搜索用法",
+                "🔍",
+                "/search 关键词（如 /search 哈利波特）\n指定站点：/search @站点id 关键词\n一键自动下：/search go 关键词",
+            )
         action_word = "搜索并下载" if auto_download else "搜索"
-        notifier.send(f"正在 PT 站点{action_word}「{query}」，请稍候...")
-        return _text(search_pt(query, site_id=site_id, auto_download=auto_download))
+        notifier.send(f"🔍 正在 PT 站点{action_word}「{query}」，请稍候...")
+        return search_card(query, site_id=site_id, auto_download=auto_download)
 
-    def download_command(arg: str) -> str:
+    def download_command(arg: str) -> BotReply:
         indices, site_id, torrent_id = parse_download_args(arg)
         if not indices and not torrent_id:
-            return _text(download_pt())
-        notifier.send("正在下载种子并推送给 qBittorrent，请稍候...")
-        return _text(download_pt(indices=indices, site_id=site_id, torrent_id=torrent_id))
+            return download_card()
+        notifier.send("⬇️ 正在下载种子并推送给 qBittorrent，请稍候...")
+        return download_card(indices=indices, site_id=site_id, torrent_id=torrent_id)
 
-    def manual_update() -> str:
+    def link_card(go: bool) -> BotReply:
+        results = library(retry_errors=True, dry_run=not go)
+        if go:
+            return render_step_results("硬链接执行结果", "🔗", results)
+        has_action = any(item.level in {"ok", "warn", "error"} for item in results)
+        confirm = ("▶️ 立即执行硬链接并辅种", "act:link_go") if has_action else None
+        return render_step_results("硬链接预览", "🔗", results, confirm_button=confirm)
+
+    def tidy_card(go: bool) -> BotReply:
+        results = tidy(dry_run=not go)
+        if go:
+            return render_step_results("下载目录整理结果", "🧹", results)
+        has_action = any(item.level in {"ok", "warn"} for item in results)
+        confirm = ("▶️ 立即执行整理", "act:tidy_go") if has_action else None
+        return render_step_results("下载目录整理预览", "🧹", results, confirm_button=confirm)
+
+    def reseed_card(go: bool) -> BotReply:
+        results = reseed(dry_run=not go)
+        if go:
+            return render_step_results("跨站辅种执行结果", "🌱", results)
+        has_action = any(item.level == "ok" for item in results)
+        confirm = ("▶️ 立即执行辅种", "act:reseed_go") if has_action else None
+        return render_step_results("跨站辅种预览", "🌱", results, confirm_button=confirm)
+
+    def checkin_card(site_id: str | None) -> BotReply:
+        return render_step_results("站点签到结果", "✅", checkin(site_id))
+
+    def logs_card(count: int) -> BotReply:
+        text = tail_log(log_path, count) if log_path else "日志文件未初始化"
+        return render_logs_card(text, count)
+
+    def manual_update() -> BotReply:
         current = store.get()
         branch = current.update.branch or "当前分支"
-        notifier.send(f"正在检查 Git 更新（分支 {branch}），请稍候...")
+        notifier.send(f"⬆️ 正在检查 Git 更新（分支 {branch}），请稍候...")
         result = Updater(current).run(manual=True)
         if result.restart:
             _arm_restart(store, db, notifier, restart_requested, result)
-        return result.message
+        icon = "✅" if result.updated else ("⚠️" if "失败" in result.message or "超时" in result.message else "ℹ️")
+        return render_notice_card("代码热更新", icon, result.message)
 
-    def dispatch_intent(intent: str, data: dict) -> str | None:
+    def dispatch_intent(intent: str, data: dict, rich_holder: list[BotReply]) -> str | None:
+        reply: BotReply | None = None
         if intent == "status":
-            return status_text()
-        if intent == "search":
+            reply = status_card()
+        elif intent == "search":
             query = str(data.get("action_query") or "").strip()
             raw_site = str(data.get("action_site") or "").strip()
             if not query:
                 return "请告诉我你想搜什么关键词，例如：搜一下 哈利波特 2160p"
-            return _text(search_pt(query, site_id=raw_site or None, auto_download=False))
-        if intent == "search_download":
+            reply = search_card(query, site_id=raw_site or None, auto_download=False)
+        elif intent == "search_download":
             query = str(data.get("action_query") or "").strip()
             raw_site = str(data.get("action_site") or "").strip()
             if not query:
                 return "请告诉我你想搜索并下载什么资源，例如：搜一下 沙丘2 2160p 直接下到 qb"
-            return _text(search_pt(query, site_id=raw_site or None, auto_download=True))
-        if intent == "download":
+            reply = search_card(query, site_id=raw_site or None, auto_download=True)
+        elif intent == "download":
             raw_indices = data.get("action_indices")
             indices: list[int] = []
             if isinstance(raw_indices, list):
@@ -307,59 +397,132 @@ def run_service(config_path: Path) -> None:
                 indices.extend(parse_download_indices(raw_indices))
             raw_site = str(data.get("action_site") or "").strip()
             raw_tid = str(data.get("action_torrent_id") or "").strip()
-            return _text(
-                download_pt(
-                    indices=indices or None,
-                    site_id=raw_site or None,
-                    torrent_id=raw_tid or None,
-                )
+            reply = download_card(
+                indices=indices or None,
+                site_id=raw_site or None,
+                torrent_id=raw_tid or None,
             )
-        if intent == "checkin":
+        elif intent == "checkin":
             raw_site = str(data.get("action_site") or "").strip()
             site_id = _resolve_site_id(store.get(), raw_site) if raw_site else None
-            return _text(checkin(site_id))
-        if intent == "link_preview":
-            return _text(library(retry_errors=True, dry_run=True))
-        if intent == "link_go":
-            return _text(library(retry_errors=True, dry_run=False))
-        if intent == "tidy_preview":
-            return _text(tidy(dry_run=True))
-        if intent == "tidy_go":
-            return _text(tidy(dry_run=False))
-        if intent == "reseed_preview":
-            return _text(reseed(dry_run=True))
-        if intent == "reseed_go":
-            return _text(reseed(dry_run=False))
-        if intent == "config_show":
-            return describe_config(store.get())
-        if intent == "sites_show":
-            return describe_sites(store.get())
-        if intent == "update":
-            return manual_update()
-        if intent == "logs":
+            reply = checkin_card(site_id)
+        elif intent == "link_preview":
+            reply = link_card(False)
+        elif intent == "link_go":
+            reply = link_card(True)
+        elif intent == "tidy_preview":
+            reply = tidy_card(False)
+        elif intent == "tidy_go":
+            reply = tidy_card(True)
+        elif intent == "reseed_preview":
+            reply = reseed_card(False)
+        elif intent == "reseed_go":
+            reply = reseed_card(True)
+        elif intent == "config_show":
+            reply = render_config_card(store.get())
+        elif intent == "sites_show":
+            reply = render_sites_card(store.get())
+        elif intent == "update":
+            reply = manual_update()
+        elif intent == "logs":
             raw_lines = data.get("action_lines")
             count = int(raw_lines) if isinstance(raw_lines, int) and raw_lines > 0 else 40
-            return tail_log(log_path, count) if log_path else "日志文件未初始化"
-        if intent == "help":
-            return HELP
+            reply = logs_card(count)
+        elif intent == "help":
+            reply = render_help_card()
+        if reply is not None:
+            rich_holder.append(reply)
+            return ""
         return None
 
-    def configure_text(text: str) -> str:
-        notifier.send("收到，正在交由 DeepSeek 识别意图并处理...")
-        return configure(store, text, dispatch=dispatch_intent)
+    def configure_text(text: str) -> ReplyPayload:
+        notifier.send("🤖 收到，正在交由 DeepSeek 理解意图并处理...")
+        rich_holder: list[BotReply] = []
+        text_out = configure(store, text, dispatch=lambda intent, data: dispatch_intent(intent, data, rich_holder))
+        if rich_holder:
+            if "已保存：" in text_out or "没有写入：" in text_out:
+                notifier.send(render_notice_card("配置更新", "⚙️", text_out))
+            return rich_holder[0]
+        if "已保存：" in text_out:
+            return render_notice_card("配置已更新", "✅", text_out)
+        if text_out.startswith("没有写入："):
+            return render_notice_card("配置未写入", "⚠️", text_out)
+        return render_notice_card("助手回复", "🤖", text_out)
+
+    def handle_callback(user_id: int, cb_data: str) -> ReplyPayload:
+        del user_id
+        if cb_data.startswith("sp:"):
+            page_str = cb_data[3:]
+            page = int(page_str) if page_str.isdigit() else 1
+            rows = db.list_search_results()
+            if not rows:
+                return render_notice_card("搜索缓存已清空", "ℹ️", "请重新发 /search 关键词 搜索。")
+            query = str(rows[0].get("query") or "")
+            return render_search_page(query, rows, page=page, edit_in_place=True)
+        if cb_data == "dl:best":
+            rows = db.list_search_results()
+            best = pick_best_cached_index(rows)
+            if best is None:
+                return render_notice_card("暂无搜索缓存", "ℹ️", "请先发 /search 关键词 搜索。")
+            notifier.send(f"⚡ 已选定最优候选 #{best}，正在下载种子并推送给 qBittorrent...")
+            return download_card(indices=[best])
+        if cb_data.startswith("dl:"):
+            idx_str = cb_data[3:]
+            if idx_str.isdigit():
+                idx = int(idx_str)
+                notifier.send(f"⬇️ 正在下载 #{idx} 并推送给 qBittorrent，请稍候...")
+                return download_card(indices=[idx])
+        if cb_data == "act:status":
+            return status_card(edit_in_place=False)
+        if cb_data == "act:status_refresh":
+            return status_card(edit_in_place=True)
+        if cb_data == "act:checkin":
+            notifier.send("✅ 正在执行全部站点签到，请稍候...")
+            return checkin_card(None)
+        if cb_data == "act:link_preview":
+            return link_card(False)
+        if cb_data == "act:link_go":
+            notifier.send("🔗 正在执行硬链接并检查辅种，请稍候...")
+            return link_card(True)
+        if cb_data == "act:tidy_preview":
+            return tidy_card(False)
+        if cb_data == "act:tidy_go":
+            notifier.send("🧹 正在整理下载目录，请稍候...")
+            return tidy_card(True)
+        if cb_data == "act:reseed_preview":
+            return reseed_card(False)
+        if cb_data == "act:reseed_go":
+            notifier.send("🌱 正在执行跨站辅种，请稍候...")
+            return reseed_card(True)
+        if cb_data == "act:config":
+            return render_config_card(store.get())
+        if cb_data == "act:sites":
+            return render_sites_card(store.get())
+        if cb_data == "act:reload":
+            return manual_reload()
+        if cb_data == "act:update":
+            return manual_update()
+        if cb_data.startswith("act:logs:"):
+            tail = cb_data.rsplit(":", 1)[-1]
+            count = int(tail) if tail.isdigit() else 40
+            return logs_card(max(1, min(count, 120)))
+        return ""
 
     actions = CommandActions(
-        status=status_text,
-        checkin=lambda site: _text(checkin(site)),
-        link=lambda go: _text(library(retry_errors=True, dry_run=not go)),
-        tidy=lambda go: _text(tidy(dry_run=not go)),
-        reseed=lambda go: _text(reseed(dry_run=not go)),
+        status=status_card,
+        checkin=checkin_card,
+        link=link_card,
+        tidy=tidy_card,
+        reseed=reseed_card,
         reload=manual_reload,
         update=manual_update,
         configure=configure_text,
-        logs=lambda n: tail_log(log_path, n) if log_path else "日志文件未初始化",
+        logs=logs_card,
         search=search_command,
         download=download_command,
+        help_reply=render_help_card,
+        config_reply=lambda: render_config_card(store.get()),
+        sites_reply=lambda: render_sites_card(store.get()),
     )
 
     def apply_jobs() -> None:
@@ -374,7 +537,7 @@ def run_service(config_path: Path) -> None:
             notifier.send(f"定时任务没有更新：{exc}")
             return
         scheduler.add_job(
-            lambda: notifier.emit(checkin(None), always=True),
+            lambda: notifier.emit(checkin(None), always=True, title="每日定时签到", icon="✅"),
             trigger,
             id="checkin",
             max_instances=1,
@@ -384,7 +547,7 @@ def run_service(config_path: Path) -> None:
         )
         soon = datetime.now()
         scheduler.add_job(
-            lambda: notifier.emit(library(False, False)),
+            lambda: notifier.emit(library(False, False), title="自动整理与硬链接", icon="🔗"),
             "interval",
             seconds=current.scheduler.poll_seconds,
             id="library",
@@ -395,7 +558,7 @@ def run_service(config_path: Path) -> None:
             replace_existing=True,
         )
         scheduler.add_job(
-            lambda: notifier.emit(promote()),
+            lambda: notifier.emit(promote(), title="辅种校验推进", icon="🌱"),
             "interval",
             minutes=1,
             id="promote",
@@ -472,8 +635,7 @@ def run_service(config_path: Path) -> None:
         rev = current_revision(restarted_root)
         subj = current_subject(restarted_root)
         detail = f"{rev}：{subj}" if rev and subj else rev
-        suffix = f"（{detail}）" if detail else ""
-        notifier.send(f"热更新完成{suffix}，未重启 Docker")
+        notifier.send(render_notice_card("热更新完成（未重启 Docker）", "🚀", f"当前版本：{detail or '最新'}"))
     last_revision = store.revision
     log.info("已启动。在 Telegram 里给机器人发 /help")
     try:
@@ -498,7 +660,11 @@ def run_service(config_path: Path) -> None:
                 continue
             if not commands_registered:
                 commands_registered = bot.register_commands()
-            bot.poll_once(lambda user, text: execute(text, user, store, actions), timeout=15)
+            bot.poll_once(
+                lambda user, text: execute(text, user, store, actions),
+                on_callback=handle_callback,
+                timeout=15,
+            )
             if store.revision != last_revision:
                 apply_jobs()
                 last_revision = store.revision
