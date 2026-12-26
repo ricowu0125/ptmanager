@@ -224,3 +224,83 @@ def test_reseed_load_locals_ignores_torrents_outside_configured_download_dir(tmp
     locals_, notes = load_locals(fake, qb_prefix="", local_prefix=str(media))
     assert [item.infohash for item in locals_] == ["m1"]
     assert notes == []
+
+
+def test_search_for_reports_reseed_status_skips_origin_site_and_notifier_keeps_summary(tmp_path):
+    from contextlib import contextmanager
+    from ptmanager.config import SearchSiteConfig, SiteConfig
+    from ptmanager.models import SearchHit, StepResult
+    from ptmanager.service import Notifier
+
+    save = tmp_path / "down"
+    write_file(save, "Ratatouille.2007/Ratatouille.2007.mkv", 100)
+    local_raw = make_torrent("Ratatouille.2007", [(("Ratatouille.2007.mkv",), 100)], source=b"aud")
+    local_hash = parse_torrent(local_raw).infohash
+
+    site_aud = SiteConfig(
+        id="aud",
+        name="观众",
+        url="https://aud.local",
+        cookie="uid=1",
+        search=SearchSiteConfig(enabled=True),
+    )
+    site_hdh = SiteConfig(
+        id="hdh",
+        name="HDHome",
+        url="https://hdh.local",
+        cookie="uid=2",
+        search=SearchSiteConfig(enabled=False),
+    )
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        reseed=ReSeedConfig(pause_seconds=0, min_total_bytes=1, min_largest_file_bytes=1),
+        sites=[site_aud, site_hdh],
+    )
+    db = Database(tmp_path / "data" / "pt.db")
+    fake = FakeQB()
+    add_completed(fake, local_hash, "Ratatouille.2007.2160p-ADE", "", save, [("Ratatouille.2007/Ratatouille.2007.mkv", 100)])
+    fake.add_tags(local_hash, ["from-aud", "ptmanager-dl"])
+
+    queried: list[tuple[str, str]] = []
+
+    class _Adapter:
+        def __init__(self, site):
+            self.site = site
+
+        @contextmanager
+        def open_client(self):
+            yield object()
+
+        def search(self, _c, query: str):
+            queried.append((self.site.id, query))
+            return []
+
+        def download(self, _c, _hit: SearchHit) -> bytes:
+            return b""
+
+    res = ReseedService(config, db, adapter_factory=lambda s: _Adapter(s)).search_for(fake, {local_hash})
+    # 不再回查来源站 aud，并给出明确辅种状态与未开启站点提示
+    assert queried == []
+    assert any("暂无其他已开启辅种搜索的站点" in item.message and "hdh" in item.message for item in res)
+
+    # Notifier.emit：当同一批结果里有硬链接 ok 时，附带的辅种 info 汇总一并通知；纯空闲 info 保持静默
+    sent = []
+
+    class _StubBot:
+        def send(self, msg):
+            sent.append(msg)
+
+    notifier = Notifier(_StubBot())
+    notifier.emit([StepResult("info", "没有新的已完成任务需要硬链接")], title="自动整理与硬链接")
+    assert sent == []
+
+    notifier.emit(
+        [
+            StepResult("ok", "硬链接《美食总动员》：美食总动员 (2007).mkv"),
+            StepResult("info", "自动辅种已查（HDHome）：检查 3 个候选，暂无可辅种资源"),
+        ],
+        title="自动整理与硬链接",
+    )
+    assert len(sent) == 1
+    assert "美食总动员" in sent[0].text
+    assert "自动辅种已查（HDHome）" in sent[0].text

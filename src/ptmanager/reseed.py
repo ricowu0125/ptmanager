@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import re
 import time
 from pathlib import Path
 
-from ptmanager.config import AppConfig
+from ptmanager.config import AppConfig, SiteConfig
 from ptmanager.db import Database
 from ptmanager.fsutil import LinkError, place_link
 from ptmanager.matcher import plan_match
@@ -16,6 +17,7 @@ from ptmanager.models import (
     ParsedTorrent,
     StepResult,
 )
+from ptmanager.naming import parse_release
 from ptmanager.paths import in_download_dir, map_save_path, safe_parts, split_rel, split_tags, unmap_save_path
 from ptmanager.qbittorrent import QbError
 from ptmanager.sites.nexusphp import NexusPHPAdapter, SiteError, is_placeholder
@@ -28,10 +30,17 @@ _KEEP = {"mismatch", "seeding", "checking", "added"}
 
 
 class ReseedService:
-    def __init__(self, config: AppConfig, db: Database):
+    def __init__(
+        self,
+        config: AppConfig,
+        db: Database,
+        *,
+        adapter_factory: Callable[[SiteConfig], NexusPHPAdapter] | None = None,
+    ):
         self.config = config
         self.db = db
         self._mirror_note = False
+        self._adapter_factory = adapter_factory
 
     def run(self, qb, *, dry_run: bool = False, limit: int | None = None) -> list[StepResult]:
         results = self.promote(qb, dry_run=dry_run)
@@ -48,7 +57,7 @@ class ReseedService:
             results.append(StepResult("info", "没有可用于辅种的已完成任务"))
             return results
         budget = self.config.reseed.max_new_per_run if limit is None else max(0, limit)
-        stats = {"added": 0, "checked": 0, "small": 0}
+        stats = {"added": 0, "checked": 0, "small": 0, "existing": 0}
         self._from_watch(qb, locals_, stats, budget, dry_run, results)
         if stats["added"] < budget:
             self._from_sites(qb, locals_, stats, budget, dry_run, results)
@@ -82,14 +91,39 @@ class ReseedService:
         if not locals_:
             return results
         budget = self.config.reseed.max_new_per_run
-        stats = {"added": 0, "checked": 0, "small": 0}
-        self._from_sites(qb, locals_, stats, budget, dry_run, results)
-        if stats["added"] or stats["checked"]:
-            verb = "将添加" if dry_run else "已添加"
+        stats = {"added": 0, "checked": 0, "small": 0, "existing": 0}
+        searched_sites = self._from_sites(qb, locals_, stats, budget, dry_run, results)
+        verb = "将添加" if dry_run else "已添加"
+        disabled_sites = [
+            site.id
+            for site in self.config.sites
+            if site.type == "nexusphp" and site.cookie and not is_placeholder(site.url) and not site.search.enabled
+        ]
+        tip = ""
+        if stats["added"] == 0 and disabled_sites:
+            joined = "、".join(disabled_sites)
+            tip = f"（{joined} 未开辅种搜索，发 /site search {disabled_sites[0]} on 可开启）"
+        if stats["added"] > 0:
+            sites_text = "、".join(searched_sites) or "站点"
+            results.append(
+                StepResult(
+                    "ok",
+                    f"自动辅种（{sites_text}）：{verb} {stats['added']} 个，检查 {stats['checked']} 个候选，校验通过后自动做种。",
+                )
+            )
+        elif searched_sites:
+            sites_text = "、".join(searched_sites)
             results.append(
                 StepResult(
                     "info",
-                    f"完成任务的辅种：{verb} {stats['added']} 个，检查 {stats['checked']} 个种子。",
+                    f"自动辅种已查（{sites_text}）：检查 {stats['checked']} 个候选，暂无可辅种资源{tip}",
+                )
+            )
+        elif not any(item.level in {"warn", "error"} for item in results):
+            results.append(
+                StepResult(
+                    "info",
+                    f"自动辅种：暂无其他已开启辅种搜索的站点{tip}",
                 )
             )
         return results
@@ -155,7 +189,7 @@ class ReseedService:
             if self._consider(qb, locals_, parsed, data, "watch", stats, dry_run, results):
                 stats["added"] += 1
 
-    def _from_sites(self, qb, locals_, stats, budget, dry_run, results) -> None:
+    def _from_sites(self, qb, locals_, stats, budget, dry_run, results) -> list[str]:
         sites = [
             site
             for site in self.config.sites
@@ -163,9 +197,10 @@ class ReseedService:
         ]
         if not sites and not self.config.reseed.watch_dir:
             results.append(StepResult("info", "没有开启搜索的站点，也没有 reseed.watch_dir"))
-            return
+            return []
         ordered = sorted(locals_, key=lambda item: item.total_bytes, reverse=True)
         day = today_text(self.config.scheduler.timezone)
+        searched_sites: list[str] = []
         for site in sites:
             if stats["added"] >= budget:
                 break
@@ -173,7 +208,7 @@ class ReseedService:
                 results.append(StepResult("warn", f"{site.name} 未配置 Cookie，跳过辅种搜索"))
                 continue
             searched = 0
-            adapter = NexusPHPAdapter(site, self.config.http)
+            adapter = self._make_adapter(site)
             try:
                 with adapter.open_client() as client:
                     for local in ordered:
@@ -181,13 +216,28 @@ class ReseedService:
                             break
                         if self.db.searched(site.id, local.infohash, day):
                             continue
+                        # 如果该任务就是从本站下载的，跳过回查本站并记为今日已处理
+                        if f"from-{site.id}".lower() in {tag.lower() for tag in local.tags}:
+                            if not dry_run:
+                                self.db.mark_searched(site.id, local.infohash, day)
+                            continue
                         searched += 1
-                        try:
-                            hits = adapter.search(client, _query(local.name))
-                        except SiteError as exc:
-                            results.append(StepResult("error", f"{site.name} 搜索《{local.name}》失败：{exc}"))
+                        if site.name not in searched_sites:
+                            searched_sites.append(site.name)
+                        hits = []
+                        failed_site = False
+                        for query_text in _queries(local.name):
+                            try:
+                                hits = adapter.search(client, query_text)
+                            except SiteError as exc:
+                                results.append(StepResult("error", f"{site.name} 搜索《{local.name}》失败：{exc}"))
+                                failed_site = True
+                                break
+                            self._pause()
+                            if hits:
+                                break
+                        if failed_site:
                             break
-                        self._pause()
                         done = True
                         for hit in hits[: self.config.reseed.max_hits_per_site]:
                             if stats["added"] >= budget:
@@ -211,6 +261,12 @@ class ReseedService:
                             self.db.mark_searched(site.id, local.infohash, day)
             except SiteError as exc:
                 results.append(StepResult("error", f"{site.name}：{exc}"))
+        return searched_sites
+
+    def _make_adapter(self, site: SiteConfig) -> NexusPHPAdapter:
+        if self._adapter_factory is not None:
+            return self._adapter_factory(site)
+        return NexusPHPAdapter(site, self.config.http)
 
     def _consider(self, qb, locals_, parsed: ParsedTorrent, data: bytes, site_id: str, stats, dry_run: bool, results) -> bool:
         remote_hash = parsed.infohash.lower()
@@ -484,4 +540,16 @@ def _busy(state: str) -> bool:
 
 
 def _query(name: str) -> str:
-    return re.sub(r"\s+", " ", name).strip()[:150]
+    cleaned = name.replace(".", " ").replace("_", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()[:150]
+
+
+def _queries(name: str) -> list[str]:
+    primary = _query(name)
+    out = [primary] if primary else []
+    title, year = parse_release(name)
+    fallback = f"{title} {year}".strip() if year else title.strip()
+    fallback = re.sub(r"\s+", " ", fallback).strip()[:120]
+    if fallback and fallback.lower() not in {q.lower() for q in out}:
+        out.append(fallback)
+    return out

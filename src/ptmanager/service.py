@@ -62,14 +62,20 @@ class Notifier:
         self._seen: deque[str] = deque(maxlen=400)
 
     def emit(self, results: list[StepResult], *, always: bool = False, title: str = "", icon: str = "📣") -> None:
+        has_action = any(
+            item.level != "info" and (always or item.message not in self._seen)
+            for item in results
+        )
         picked: list[StepResult] = []
         for item in results:
-            if not always and item.level == "info":
+            if item.level == "info":
+                if not always and not has_action:
+                    continue
+                picked.append(item)
                 continue
             if not always and item.message in self._seen:
                 continue
-            if item.level != "info":
-                self._seen.append(item.message)
+            self._seen.append(item.message)
             picked.append(item)
         if picked:
             if title:
@@ -628,7 +634,7 @@ def run_service(config_path: Path) -> None:
         )
         if _search_on(current):
             scheduler.add_job(
-                lambda: notifier.emit(reseed(False)),
+                lambda: notifier.emit(reseed(False), title="定时跨站辅种", icon="🌱"),
                 "interval",
                 hours=current.scheduler.reseed_hours,
                 id="reseed",
@@ -638,7 +644,7 @@ def run_service(config_path: Path) -> None:
                 replace_existing=True,
             )
             scheduler.add_job(
-                lambda: notifier.emit(library(True, False)),
+                lambda: notifier.emit(library(True, False), title="硬链接与辅种重试", icon="🔗"),
                 "interval",
                 hours=current.scheduler.reseed_hours,
                 id="library-retry",
