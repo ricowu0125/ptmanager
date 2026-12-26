@@ -363,7 +363,7 @@ def run_service(config_path: Path) -> None:
         result = Updater(current).run(manual=True)
         if result.restart:
             _arm_restart(store, db, notifier, restart_requested, result)
-        icon = "✅" if result.updated else ("⚠️" if "失败" in result.message or "超时" in result.message else "ℹ️")
+        icon = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "error": "❌"}.get(result.level, "ℹ️")
         return render_notice_card("代码热更新", icon, result.message)
 
     def dispatch_intent(intent: str, data: dict, rich_holder: list[BotReply]) -> str | None:

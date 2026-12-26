@@ -189,3 +189,36 @@ def test_telegram_bot_sends_html_falls_back_on_400_and_handles_callbacks():
     edit_payload = next(p for m, p in calls if m == "editMessageText")
     assert edit_payload["message_id"] == 51
     assert edit_payload["parse_mode"] == "HTML"
+
+
+def test_telegram_poll_catches_handler_exceptions_instead_of_crashing():
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content.decode("utf-8"))
+        if method == "getUpdates":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {
+                            "update_id": 20,
+                            "message": {"from": {"id": 5}, "chat": {"id": 5}, "text": "/update"},
+                        }
+                    ],
+                },
+            )
+        if method == "sendMessage":
+            sent.append(payload["text"])
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    config = AppConfig(telegram=TelegramConfig(token="bot-token", allowed_user_ids=[5]))
+    bot = TelegramBot(lambda: config, transport=httpx.MockTransport(handler))
+
+    def boom(_user: int, _text: str):
+        raise RuntimeError("boom-error")
+
+    bot.poll_once(boom)
+    assert any("boom-error" in msg for msg in sent)

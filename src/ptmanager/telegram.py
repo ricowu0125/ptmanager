@@ -143,7 +143,11 @@ class TelegramBot:
             }
             if allowed and (not is_cmd or slow_cmd):
                 self._send_typing(config, chat_id)
-            reply = on_text(user_id, text)
+            try:
+                reply = on_text(user_id, text)
+            except Exception as exc:
+                log.exception("处理 Telegram 消息异常 user_id=%d kind=%s", user_id, cmd_tag)
+                reply = f"❌ 处理请求时发生异常：{type(exc).__name__}: {exc}"
             if reply:
                 ok = self.send(reply, chat_id=chat_id)
                 reply_len = len(reply.text) if isinstance(reply, BotReply) else len(reply)
@@ -245,7 +249,11 @@ class TelegramBot:
             return
         if not cb_data.startswith("sp:"):
             self._send_typing(config, chat_id)
-        reply = on_callback(user_id, cb_data)
+        try:
+            reply = on_callback(user_id, cb_data)
+        except Exception as exc:
+            log.exception("处理 Telegram 按钮回调异常 user_id=%d data=%s", user_id, cb_data[:48])
+            reply = f"❌ 处理按钮操作时发生异常：{type(exc).__name__}: {exc}"
         if not reply:
             return
         if isinstance(reply, BotReply) and reply.edit_in_place and message_id:
