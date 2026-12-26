@@ -110,3 +110,124 @@ def test_missing_root_is_not_created(tmp_path):
     assert not root.exists()
     assert ready == []
     assert any("硬链接目录不存在" in item.message for item in results)
+
+
+def test_already_hardlinked_inode_in_library_is_skipped_without_calling_tmdb(tmp_path):
+    import os
+
+    save = tmp_path / "down"
+    root = tmp_path / "library"
+    existing_dir = root / "哈利·波特 (2026)" / "Season 1"
+    existing_dir.mkdir(parents=True)
+    src = write_file(save, "Harry Potter S01/Harry.Potter.S01E01.mkv", 16)
+    # 模拟此前已由其他工具（如 MoviePilot）或跨站种子建立过硬链接，且 qB 任务之前被标过 hardlink-error
+    os.link(src, existing_dir / "哈利·波特 - S01E01 - 第 1 集.mkv")
+
+    fake = FakeQB()
+    add_completed(
+        fake,
+        "hp1",
+        "Harry.Potter.S01E01",
+        "",
+        Path("/downloads"),
+        [("Harry Potter S01/Harry.Potter.S01E01.mkv", 16)],
+    )
+    fake.add_tags("hp1", ["hardlink-error"])
+
+    class ExplodeIdentifier:
+        def identify(self, name, files):
+            raise AssertionError("已有同 inode 硬链接时不应再调用 TMDB")
+
+    results, ready = _service(tmp_path, root, ExplodeIdentifier(), save).run(fake, retry_errors=True)
+    assert ready == []
+    assert "hardlinked" in fake.torrent("hp1")["tags"]
+    assert "hardlink-error" not in fake.torrent("hp1")["tags"]
+    assert not (root / "哈利·波特 (2026)" / "第 1 季").exists()
+    assert any("跳过重复硬链接" in item.message for item in results)
+
+
+def test_cross_seeded_same_file_in_same_run_is_not_hardlinked_twice(tmp_path):
+    import os
+
+    save = tmp_path / "down"
+    root = tmp_path / "library"
+    existing_dir = root / "老片 (2020)"
+    existing_dir.mkdir(parents=True)
+    # 先预热一个已硬链接任务，确保 inode_cache 已被初始化
+    old_src = write_file(save, "Old.2020/Old.2020.mkv", 8)
+    os.link(old_src, existing_dir / "老片 (2020).mkv")
+
+    # 两个跨站辅种指向同一新文件
+    shared = write_file(save, "New.2025/New.2025.mkv", 12)
+    fake = FakeQB()
+    add_completed(fake, "old1", "Old.2020", "", Path("/downloads"), [("Old.2020/Old.2020.mkv", 8)])
+    add_completed(fake, "new1", "New.2025.SiteA", "", Path("/downloads"), [("New.2025/New.2025.mkv", 12)])
+    add_completed(fake, "new2", "New.2025.SiteB", "", Path("/downloads"), [("New.2025/New.2025.mkv", 12)])
+
+    identifier = Fixed(Identity(kind="movie", title="新片", year=2025, fallback=False))
+    results, _ready = _service(tmp_path, root, identifier, save).run(fake)
+
+    assert identifier.calls == 1
+    assert (root / "新片 (2025)" / "新片 (2025).mkv").stat().st_ino == shared.stat().st_ino
+    assert "hardlinked" in fake.torrent("old1")["tags"]
+    assert "hardlinked" in fake.torrent("new1")["tags"]
+    assert "hardlinked" in fake.torrent("new2")["tags"]
+    assert any("New.2025.SiteB" in item.message and "跳过重复硬链接" in item.message for item in results)
+
+
+def test_partial_season_only_links_new_episode_and_reuses_existing_season_dir(tmp_path):
+    import os
+
+    save = tmp_path / "down"
+    root = tmp_path / "library"
+    existing_season = root / "哈利·波特 (2026)" / "Season 1"
+    existing_season.mkdir(parents=True)
+
+    e01 = write_file(save, "Harry Potter S01/Harry.Potter.S01E01.mkv", 16)
+    e02 = write_file(save, "Harry Potter S01/Harry.Potter.S01E02.mkv", 18)
+    # 第 1 集此前已硬链接在 Season 1 下，第 2 集是新更新的
+    os.link(e01, existing_season / "哈利·波特 - S01E01.mkv")
+
+    fake = FakeQB()
+    add_completed(
+        fake,
+        "hp_pack",
+        "Harry.Potter.S01",
+        "",
+        Path("/downloads"),
+        [
+            ("Harry Potter S01/Harry.Potter.S01E01.mkv", 16),
+            ("Harry Potter S01/Harry.Potter.S01E02.mkv", 18),
+        ],
+    )
+    identifier = Fixed(Identity(kind="tv", title="哈利·波特", year=2026, fallback=False))
+    _service(tmp_path, root, identifier, save).run(fake)
+
+    # 第 1 集不被重复硬链接，第 2 集复用现有 Season 1 目录，不新建 competing 的“第 1 季”
+    assert not (root / "哈利·波特 (2026)" / "第 1 季").exists()
+    assert not (existing_season / "哈利·波特 S01E01.mkv").exists()
+    assert (existing_season / "哈利·波特 S01E02.mkv").stat().st_ino == e02.stat().st_ino
+    assert "hardlinked" in fake.torrent("hp_pack")["tags"]
+
+
+def test_many_already_hardlinked_torrents_collapse_into_summary_line(tmp_path):
+    import os
+
+    save = tmp_path / "down"
+    root = tmp_path / "library"
+    root.mkdir()
+    fake = FakeQB()
+    for idx in range(7):
+        src = write_file(save, f"Show{idx}/Show{idx}.mkv", 8)
+        dest_dir = root / f"剧{idx} (2020)"
+        dest_dir.mkdir()
+        os.link(src, dest_dir / f"剧{idx} (2020).mkv")
+        add_completed(fake, f"h{idx}", f"Show{idx}", "", Path("/downloads"), [(f"Show{idx}/Show{idx}.mkv", 8)])
+
+    class ExplodeIdentifier:
+        def identify(self, name, files):
+            raise AssertionError("不应调用 TMDB")
+
+    results, _ready = _service(tmp_path, root, ExplodeIdentifier(), save).run(fake)
+    assert len(results) == 1
+    assert "已跳过 7 个" in results[0].message

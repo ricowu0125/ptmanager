@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+import os
+import stat
 import time
 from dataclasses import dataclass
 from fnmatch import fnmatch
@@ -17,6 +20,8 @@ from ptmanager.models import (
 from ptmanager.naming import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, is_bdmv, plan_layout
 from ptmanager.paths import map_save_path, split_rel, split_tags
 from ptmanager.tmdb import Identity, TmdbError
+
+log = logging.getLogger("ptmanager.library")
 
 
 RECENT_SECONDS = 36 * 3600
@@ -57,9 +62,22 @@ class LibraryService:
             ], []
 
         results: list[StepResult] = []
+        skipped_existing: list[str] = []
         ready: list[str] = []
         now = time.time()
         skipped_hashes = {item.lower() for item in (skip_hashes or set())}
+        inode_cache: list[set[tuple[int, int]] | None] = [None]
+
+        def existing_inodes() -> set[tuple[int, int]]:
+            if inode_cache[0] is None:
+                inode_cache[0] = _scan_inodes(root)
+                log.debug("已建立硬链接目录 inode 索引：%d 个文件", len(inode_cache[0]))
+            return inode_cache[0]
+
+        def record_inode(key: tuple[int, int] | None) -> None:
+            if key is not None and inode_cache[0] is not None:
+                inode_cache[0].add(key)
+
         for torrent in qb.torrents(torrent_filter="completed"):
             infohash = str(torrent.get("hash") or "")
             if infohash.lower() in skipped_hashes:
@@ -76,10 +94,43 @@ class LibraryService:
                 continue
             if HARDLINK_ERROR_TAG in tags and not retry_errors and not dry_run:
                 continue
-            outcome, messages = self._one(qb, torrent, root, dry_run=dry_run)
+            outcome, messages = self._one(
+                qb,
+                torrent,
+                root,
+                dry_run=dry_run,
+                get_inodes=existing_inodes,
+                record_inode=record_inode,
+            )
             results.extend(messages)
-            if outcome in {"ready", "files"}:
+            if outcome == "already_linked":
+                skipped_existing.append(name)
+                if _recent(torrent, now):
+                    ready.append(infohash)
+            elif outcome in {"ready", "files"}:
                 ready.append(infohash)
+        if skipped_existing:
+            if len(skipped_existing) <= 5:
+                for item_name in skipped_existing:
+                    if dry_run:
+                        results.append(StepResult("info", f"《{item_name}》已存在硬链接，跳过"))
+                    else:
+                        results.append(StepResult("info", f"《{item_name}》已在硬链接目录存在，跳过重复硬链接"))
+            else:
+                if dry_run:
+                    results.append(
+                        StepResult(
+                            "info",
+                            f"有 {len(skipped_existing)} 个任务已在硬链接目录存在，将跳过并补打 hardlinked 标签",
+                        )
+                    )
+                else:
+                    results.append(
+                        StepResult(
+                            "info",
+                            f"已跳过 {len(skipped_existing)} 个已在硬链接目录存在的任务（已自动补打 hardlinked 标签）",
+                        )
+                    )
         if not results:
             results.append(StepResult("info", "没有新的已完成任务需要硬链接"))
         return results, ready
@@ -93,13 +144,32 @@ class LibraryService:
             or category in set(options.skip_categories)
         )
 
-    def _one(self, qb, torrent: dict, root: Path, *, dry_run: bool) -> tuple[str, list[StepResult]]:
+    def _one(
+        self,
+        qb,
+        torrent: dict,
+        root: Path,
+        *,
+        dry_run: bool,
+        get_inodes,
+        record_inode,
+    ) -> tuple[str, list[StepResult]]:
         name = str(torrent.get("name") or "未命名")
         infohash = str(torrent.get("hash") or "")
         prepared = self._prepare(qb, torrent)
         if isinstance(prepared, str):
             self._mark(qb, infohash, ok=False, dry_run=dry_run)
             return "error", [StepResult("error", f"《{name}》{prepared}")]
+        # 如果该任务的所有视频文件已在 hardlink.root 下存在同 inode 硬链接（如之前整理过、MoviePilot 整理过或跨站辅种共享），
+        # 直接跳过不再重复调 TMDB 或重复硬链接，并打上 hardlinked 标签。
+        inodes: set[tuple[int, int]] | None = None
+        videos = [(src, rel) for src, rel, _ in prepared.files if Path(rel).suffix.lower() in VIDEO_SUFFIXES]
+        if videos and _any_multi_link(videos):
+            inodes = get_inodes()
+            if _all_in_inodes(videos, inodes):
+                self._mark(qb, infohash, ok=True, dry_run=dry_run)
+                log.info("跳过已硬链接任务《%s》：全部视频已在目标目录存在同 inode", name)
+                return "already_linked", []
         try:
             identity = self.identifier.identify(name, [rel for _, rel, _ in prepared.files])
         except TmdbError as exc:
@@ -124,6 +194,9 @@ class LibraryService:
         failed = False
         created_items: list[Path] = []
         for item in layout:
+            src_key = _file_inode(item.src)
+            if inodes is not None and src_key is not None and src_key in inodes:
+                continue
             try:
                 status = place_link(item.src, item.dest, root, dry_run=dry_run)
             except LinkError as exc:
@@ -132,6 +205,8 @@ class LibraryService:
                 break
             if status in {"created", "would_create"}:
                 created_items.append(item.dest)
+            if status in {"created", "same"}:
+                record_inode(src_key)
         if created_items:
             verb = "将硬链接" if dry_run else "硬链接"
             if len(created_items) <= 12:
@@ -146,7 +221,7 @@ class LibraryService:
             return "files", messages
         self._mark(qb, infohash, ok=True, dry_run=dry_run)
         if not messages:
-            messages.append(StepResult("ok", f"《{identity.title}》硬链接已存在"))
+            messages.append(StepResult("info", f"《{identity.title}》硬链接已存在"))
         return "ready", messages
 
     def _prepare(self, qb, torrent: dict) -> _Prepared | str:
@@ -207,6 +282,45 @@ class LibraryService:
                 qb.add_tags(infohash, [HARDLINK_ERROR_TAG])
         except Exception:
             return
+
+
+def _scan_inodes(root: Path) -> set[tuple[int, int]]:
+    inodes: set[tuple[int, int]] = set()
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, filename))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                inodes.add((st.st_dev, st.st_ino))
+    return inodes
+
+
+def _file_inode(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _any_multi_link(files: list[tuple[Path, str]]) -> bool:
+    for src, _rel in files:
+        try:
+            if src.stat().st_nlink >= 2:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _all_in_inodes(files: list[tuple[Path, str]], inodes: set[tuple[int, int]]) -> bool:
+    for src, _rel in files:
+        key = _file_inode(src)
+        if key is None or key not in inodes:
+            return False
+    return True
 
 
 def _excluded(rel: str, patterns: list[str]) -> bool:

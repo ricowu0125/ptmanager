@@ -224,9 +224,20 @@ def _plan_tv(
         if name.lower() in used:
             return f"季集重复：{name}"
         used.add(name.lower())
-        links.append(PlannedLink(src, folder / f"第 {season} 季" / name))
+        links.append(PlannedLink(src, _season_dir(folder, season) / name))
     links.extend(_subtitles(folder, files, links))
     return links
+
+
+def _season_dir(folder: Path, season: int) -> Path:
+    preferred = folder / f"第 {season} 季"
+    if preferred.is_dir():
+        return preferred
+    for alias in (f"Season {season}", f"Season {season:02d}", f"S{season:02d}"):
+        candidate = folder / alias
+        if candidate.is_dir():
+            return candidate
+    return preferred
 
 
 def _subtitles(
