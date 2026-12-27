@@ -38,7 +38,8 @@ def decode_body(content: bytes, content_type: str = "") -> str:
 
 
 def html_to_text(body: str) -> str:
-    text = re.sub(r"(?is)<style\b.*?>.*?</style>", " ", body)
+    text = re.sub(r"(?is)<(?:script|style|noscript)\b.*?>.*?</(?:script|style|noscript)>", " ", body)
+    text = re.sub(r"(?s)<!--.*?-->", " ", text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = unescape(text)
     return re.sub(r"\s+", " ", text).strip()

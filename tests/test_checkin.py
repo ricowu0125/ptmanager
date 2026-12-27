@@ -124,3 +124,48 @@ def test_checkin_404_falls_back_to_homepage_keepalive_and_cleans_noisy_excerpt(t
     assert "签到已得 70" in hdh_line
     assert "做种积分" not in hdh_line
     assert "Powered by" not in hdh_line
+
+
+def test_script_comment_unlogged_text_and_banner_ratio_and_search_captcha(tmp_path):
+    from ptmanager.config import HttpConfig
+    from ptmanager.sites.nexusphp import NexusPHPAdapter, SiteError, classify_checkin
+
+    # 1. 页面内联 <script> 注释含「未登录」，但页面有 logout.php：绝不应误判为未登录
+    aud_html = (
+        "<html><head><script>/* 登录用户跨设备一致；未登录 / 无偏好时默认显示 */</script></head>"
+        "<body><a href='logout.php'>退出</a><a href='userdetails.php?id=1'>rico</a></body></html>"
+    )
+    site = SiteConfig(id="aud", name="Audiences", url="https://aud.test", cookie="c=1")
+    adapter = NexusPHPAdapter(site, HttpConfig())
+
+    def aud_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/attendance.php":
+            return httpx.Response(404, text="Not Found")
+        if request.url.path == "/index.php":
+            return httpx.Response(200, text=aud_html)
+        if request.url.path == "/torrents.php":
+            return httpx.Response(200, text="<html><body>错误 搜索人机验证未通过或验证接口超时</body></html>")
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(aud_handler)) as client:
+        status, msg = adapter.checkin(client)
+        assert status == "ok"
+        assert "首页保活" in msg
+
+        # 3. 搜索触发人机验证应明确报错，而非静默返回空列表
+        try:
+            adapter.search(client, "Whiplash")
+            raise AssertionError("应当抛出人机验证 SiteError")
+        except SiteError as exc:
+            assert "人机验证" in str(exc)
+
+    # 2. 公告栏里「分享率」出现在「签到成功」之前时，不得把「签到成功」正文截断，也不把公告带进去
+    pthome_html = (
+        "<html><body><a href='logout.php'>退出</a> 魔力值: 100 (签到已得20) "
+        "务必阅读本站盒子规则，并注意：下载大于100GB且分享率低于0.2会被直接封号 "
+        "签到成功 这是您的第 100 次签到，本次签到获得 20 个魔力值。 (c) PTHOME</body></html>"
+    )
+    st, detail = classify_checkin(200, pthome_html, "https://pthome.test/attendance.php")
+    assert st == "ok"
+    assert "签到成功" in detail
+    assert "盒子规则" not in detail

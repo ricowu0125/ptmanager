@@ -97,9 +97,10 @@ def classify_checkin(
         return "failed", "未登录，Cookie 无效或已过期"
     data = _json_object(body)
     text = _json_text(data) if data is not None else html_to_text(body)
-    if _has_any(text, ("请先登录", "请登录", "未登录", "没有登录", "not logged in")):
+    has_auth = data is None and _has_auth_markers(body)
+    if not has_auth and _has_any(text, ("请先登录", "请登录", "未登录", "没有登录", "not logged in")):
         return "failed", "未登录，Cookie 无效或已过期"
-    if _has_any(text, ("验证码", "captcha")):
+    if _has_any(text, ("验证码", "人机验证", "captcha")):
         return "failed", "站点要求验证码，这次签到需要在浏览器里手动完成"
     already = [*DEFAULT_ALREADY, *(already_keywords or [])]
     success = [*DEFAULT_SUCCESS, *(success_keywords or [])]
@@ -300,12 +301,11 @@ class NexusPHPAdapter:
         if "login.php" in final_url or "takelogin" in final_url:
             return "failed", "未登录，Cookie 无效或已过期"
         html = decode_body(home.content, home.headers.get("content-type", ""))
+        if _has_auth_markers(html):
+            return "ok", "已访问首页保活（该站点无独立签到页）"
         text = html_to_text(html)
         if _has_any(text, ("请先登录", "请登录", "未登录", "没有登录", "not logged in")):
             return "failed", "未登录，Cookie 无效或已过期"
-        lowered_html = html.lower()
-        if any(marker in lowered_html for marker in ("logout.php", "userdetails.php", "usercp.php", "mybonus.php")):
-            return "ok", "已访问首页保活（该站点无独立签到页）"
         return "failed", "无法确认登录状态（/attendance.php 返回 404）"
 
     def search(self, client: httpx.Client, query: str) -> list[SearchHit]:
@@ -319,7 +319,12 @@ class NexusPHPAdapter:
         if "login.php" in str(response.url):
             raise SiteError("搜索时未登录，Cookie 无效或已过期")
         html = decode_body(response.content, response.headers.get("content-type", ""))
-        return parse_search_results(html, self.site.id, site_name=self.site.name)
+        hits = parse_search_results(html, self.site.id, site_name=self.site.name)
+        if not hits:
+            text = html_to_text(html)
+            if _has_any(text, ("人机验证", "搜索人机验证", "请先通过验证", "captcha")):
+                raise SiteError("站点搜索触发人机验证，无法自动检索，请在浏览器里访问站点完成验证")
+        return hits
 
     def download(self, client: httpx.Client, hit: SearchHit) -> bytes:
         try:
@@ -389,6 +394,13 @@ def _has_any(text: str, words: tuple[str, ...] | list[str]) -> bool:
     return _first_match(text, words) is not None
 
 
+def _has_auth_markers(html: str) -> bool:
+    lowered = html.lower()
+    if "action=\"takelogin.php\"" in lowered or "action='takelogin.php'" in lowered:
+        return False
+    return any(marker in lowered for marker in ("logout.php", "userdetails.php", "usercp.php", "mybonus.php"))
+
+
 def _clean_checkin_excerpt(text: str, anchor: str) -> str:
     compact = re.sub(r"\s+", " ", text).strip()
     if not compact:
@@ -396,7 +408,7 @@ def _clean_checkin_excerpt(text: str, anchor: str) -> str:
     pos = compact.lower().find(anchor.lower()) if anchor.isascii() else compact.find(anchor)
     if pos < 0:
         return _excerpt(compact)
-    # 向前只回溯到最近的分句符/常见前缀，避免把顶部导航栏或QQ群号带进来
+    # 向前只回溯到最近的分句符/常见前缀，避免把顶部导航栏、公告或 QQ 群号带进来
     left_window = compact[max(0, pos - 40) : pos]
     start = pos - len(left_window)
     for sep in ("抱歉 ", "提示：", "提示:", "。", "！", "!", "\n", "]", "】", "群:"):
@@ -405,18 +417,28 @@ def _clean_checkin_excerpt(text: str, anchor: str) -> str:
             candidate_start = (pos - len(left_window)) + cut + len(sep)
             if candidate_start > start:
                 start = candidate_start
-    # 如果前面是类似 "815853113 您今天" 的数字/空格分隔，去掉前面的纯数字垃圾
     prefix = compact[start:pos]
+    # 如果前面是类似 "815853113 您今天" 的数字/空格分隔，去掉前面的纯数字垃圾
     num_prefix = re.search(r"(?:^|\s)\d{5,}\s+", prefix)
     if num_prefix:
         start += num_prefix.end()
+        prefix = compact[start:pos]
+    # 如果命中的本身就是句首关键词（如「签到成功」「本次签到获得」），且前面不是同一句主语（如「您今天」「恭喜」），直接从关键词开始
+    if anchor in {"签到成功", "本次签到获得", "签到所得"} and prefix.endswith(" "):
+        if not re.search(r"(?:您|恭喜|今日|今天|已经|已)\s*$", prefix):
+            start = pos
 
     tail = compact[start : pos + 140]
-    # 向后截断在句尾或页脚/侧栏标记之前
+    anchor_end_in_tail = (pos - start) + len(anchor)
+    # 向后截断只在关键词之后查找页脚/侧栏标记，避免前面的公告含「分享率」把正文误截断
     stop = len(tail)
     for stopper in ("(c)", "©", "Powered by", "[page created", "做种积分", "分享率", "上传量", "下载量"):
-        idx = tail.lower().find(stopper.lower()) if stopper.isascii() else tail.find(stopper)
-        if 0 < idx < stop:
+        idx = (
+            tail.lower().find(stopper.lower(), anchor_end_in_tail)
+            if stopper.isascii()
+            else tail.find(stopper, anchor_end_in_tail)
+        )
+        if anchor_end_in_tail <= idx < stop:
             stop = idx
     segment = tail[:stop].strip()
     # 优先截取到句号/感叹号为止（只要句号在命中关键词之后）
