@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import ipaddress
 import json
 import re
@@ -9,7 +10,13 @@ import logging
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
-from curl_cffi import CurlError, requests as curl_requests
+import httpx
+
+try:
+    from curl_cffi import CurlError as _CurlError, requests as _curl_requests
+except ImportError:  # 旧镜像热更新补装 curl_cffi 前的平滑回退，避免进程启动崩溃
+    _CurlError = None  # type: ignore[assignment,misc]
+    _curl_requests = None  # type: ignore[assignment]
 
 from ptmanager.config import DEFAULT_USER_AGENT, HttpConfig, SiteConfig
 from ptmanager.models import SearchHit
@@ -18,6 +25,27 @@ from ptmanager.textutil import decode_body, html_to_text, human_bytes
 log = logging.getLogger("ptmanager.site")
 # 记住本次进程中直连超时、需要走代理才通的站点，避免每次请求重复等超时
 _SITE_PREFERRED_PROXY: dict[str, str | None] = {}
+
+
+def _ensure_curl_cffi():
+    """延迟加载 curl_cffi（允许后台补装依赖后当前进程立即切换，无需崩溃）。"""
+    global _CurlError, _curl_requests
+    if _curl_requests is not None:
+        return _curl_requests, _CurlError
+    importlib.invalidate_caches()
+    try:
+        from curl_cffi import CurlError as ce, requests as cr
+    except ImportError:
+        return None, None
+    _CurlError = ce
+    _curl_requests = cr
+    return cr, ce
+
+
+def _http_error_types() -> tuple[type[BaseException], ...]:
+    if _CurlError is not None:
+        return (_CurlError, httpx.HTTPError)
+    return (httpx.HTTPError,)
 
 DEFAULT_ALREADY = (
     "已经签到",
@@ -243,10 +271,12 @@ class NexusPHPAdapter:
         return headers
 
     def _request_kwargs(self, client: object) -> dict[str, Any]:
-        jar, raw_cookie_fallback = _parse_cookies(self.site.cookie, self.site.url)
+        curl_requests, _ = _ensure_curl_cffi()
         if getattr(client, "_ptmanager_cookies_loaded", False):
+            _jar, raw_cookie_fallback = _parse_cookies(self.site.cookie, self.site.url)
             return {"headers": self._headers(include_cookie=raw_cookie_fallback)}
-        if isinstance(client, curl_requests.Session):
+        if curl_requests is not None and isinstance(client, curl_requests.Session):
+            jar, raw_cookie_fallback = _parse_cookies(self.site.cookie, self.site.url)
             kwargs: dict[str, Any] = {"headers": self._headers(include_cookie=raw_cookie_fallback)}
             if jar is not None:
                 kwargs["cookies"] = jar
@@ -255,9 +285,17 @@ class NexusPHPAdapter:
 
     @contextmanager
     def open_client(self) -> Iterator[Any]:
-        impersonate = self._impersonate()
-        jar, raw_cookie_fallback = _parse_cookies(self.site.cookie, self.site.url)
-        headers = self._headers(include_cookie=raw_cookie_fallback)
+        curl_requests, curl_error = _ensure_curl_cffi()
+        impersonate = self._impersonate() if curl_requests is not None else None
+        if curl_requests is not None:
+            jar, raw_cookie_fallback = _parse_cookies(self.site.cookie, self.site.url)
+            headers = self._headers(include_cookie=raw_cookie_fallback)
+        else:
+            log.warning("curl_cffi 尚未安装，站点 %s 暂回退到 httpx（等待自动补装依赖完成）", self.site.id)
+            jar, raw_cookie_fallback = None, True
+            headers = self._headers(include_cookie=bool(self.site.cookie))
+            headers.setdefault("User-Agent", self.site.user_agent or self.http.user_agent or DEFAULT_USER_AGENT)
+            headers.setdefault("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
         primary = self.site.proxy or self.http.proxy or None
         alternate: str | None = None
         if primary is None and self.fallback_proxy:
@@ -275,19 +313,30 @@ class NexusPHPAdapter:
             routes.insert(0, preferred)
 
         if len(routes) == 1:
-            try:
-                client = curl_requests.Session(
+            if curl_requests is not None:
+                try:
+                    client: Any = curl_requests.Session(
+                        timeout=self.http.timeout_seconds,
+                        allow_redirects=True,
+                        trust_env=False,
+                        proxies=_proxy_spec(routes[0]),
+                        headers=headers,
+                        cookies=jar,
+                        impersonate=impersonate,
+                    )
+                except Exception as exc:
+                    if curl_error is not None and isinstance(exc, curl_error):
+                        raise SiteError(f"初始化请求客户端失败：{exc}") from exc
+                    raise
+                client._ptmanager_cookies_loaded = True
+            else:
+                client = httpx.Client(
                     timeout=self.http.timeout_seconds,
-                    allow_redirects=True,
+                    follow_redirects=True,
                     trust_env=False,
-                    proxies=_proxy_spec(routes[0]),
+                    proxy=routes[0],
                     headers=headers,
-                    cookies=jar,
-                    impersonate=impersonate,
                 )
-            except CurlError as exc:
-                raise SiteError(f"初始化请求客户端失败：{exc}") from exc
-            client._ptmanager_cookies_loaded = True  # type: ignore[attr-defined]
             try:
                 yield client
             finally:
@@ -317,7 +366,7 @@ class NexusPHPAdapter:
                 response = client.post(url, data=self.site.checkin.body or None, **kwargs)
             else:
                 response = client.get(url, **kwargs)
-        except CurlError as exc:
+        except _http_error_types() as exc:
             raise SiteError(f"请求失败：{exc}") from exc
         # 部分 NexusPHP 站点（如 audiences.me）已取消 /attendance.php，404 时自动改走首页模拟登录保活
         if (
@@ -340,7 +389,7 @@ class NexusPHPAdapter:
         kwargs = self._request_kwargs(client)
         try:
             home = client.get(home_url, **kwargs)
-        except CurlError as exc:
+        except _http_error_types() as exc:
             raise SiteError(f"首页保活请求失败：{exc}") from exc
         if home.status_code >= 400:
             return "failed", f"HTTP {home.status_code}"
@@ -362,7 +411,7 @@ class NexusPHPAdapter:
         kwargs = self._request_kwargs(client)
         try:
             response = client.get(url, params=params, **kwargs)
-        except CurlError as exc:
+        except _http_error_types() as exc:
             raise SiteError(f"搜索失败：{exc}") from exc
         if "login.php" in str(response.url):
             raise SiteError("搜索时未登录，Cookie 无效或已过期")
@@ -383,7 +432,7 @@ class NexusPHPAdapter:
         kwargs = self._request_kwargs(client)
         try:
             response = client.get(url, **kwargs)
-        except CurlError as exc:
+        except _http_error_types() as exc:
             raise SiteError(f"下载种子失败：{exc}") from exc
         if "login.php" in str(response.url) or not response.content.startswith(b"d"):
             raise SiteError(f"站点 {self.site.name} 没有返回种子文件，可能是登录失效或没有下载权限")
@@ -636,10 +685,13 @@ def _cookie_domain(site_url: str) -> str:
     return host
 
 
-def _parse_cookies(raw: str, site_url: str) -> tuple[curl_requests.Cookies | None, bool]:
+def _parse_cookies(raw: str, site_url: str) -> tuple[Any, bool]:
     """将浏览器 Cookie 字符串解析为 curl_cffi Cookies；无有效键值对时回退原始 Cookie 头。"""
     if not raw:
         return None, False
+    curl_requests, _ = _ensure_curl_cffi()
+    if curl_requests is None:
+        return None, True
     pairs: list[tuple[str, str]] = []
     seen: set[str] = set()
     for part in raw.split(";"):
@@ -686,12 +738,12 @@ class _AutoProxyClient:
         self.raw_cookie = raw_cookie
         self.site_url = site_url
         self.impersonate = impersonate
-        self._clients: dict[str | None, curl_requests.Session] = {}
+        self._clients: dict[str | None, Any] = {}
 
-    def get(self, url: str, **kwargs: object) -> curl_requests.Response:
+    def get(self, url: str, **kwargs: object) -> Any:
         return self._request("GET", url, **kwargs)
 
-    def post(self, url: str, **kwargs: object) -> curl_requests.Response:
+    def post(self, url: str, **kwargs: object) -> Any:
         return self._request("POST", url, **kwargs)
 
     def close(self) -> None:
@@ -699,29 +751,40 @@ class _AutoProxyClient:
             client.close()
         self._clients.clear()
 
-    def _client_for(self, proxy: str | None) -> curl_requests.Session:
+    def _client_for(self, proxy: str | None) -> Any:
         existing = self._clients.get(proxy)
         if existing is not None:
             return existing
-        jar, _ = _parse_cookies(self.raw_cookie, self.site_url)
-        created = curl_requests.Session(
-            timeout=_curl_timeout(self.timeout, connect_cap=8.0),
-            allow_redirects=True,
-            trust_env=False,
-            proxies=_proxy_spec(proxy),
-            headers=self.headers,
-            cookies=jar,
-            impersonate=self.impersonate,
-        )
+        curl_requests, _ = _ensure_curl_cffi()
+        if curl_requests is not None:
+            jar, _ = _parse_cookies(self.raw_cookie, self.site_url)
+            created: Any = curl_requests.Session(
+                timeout=_curl_timeout(self.timeout, connect_cap=8.0),
+                allow_redirects=True,
+                trust_env=False,
+                proxies=_proxy_spec(proxy),
+                headers=self.headers,
+                cookies=jar,
+                impersonate=self.impersonate,
+            )
+        else:
+            connect_timeout = min(8.0, float(self.timeout))
+            created = httpx.Client(
+                timeout=httpx.Timeout(self.timeout, connect=connect_timeout),
+                follow_redirects=True,
+                trust_env=False,
+                proxy=proxy,
+                headers=self.headers,
+            )
         self._clients[proxy] = created
         return created
 
-    def _request(self, method: str, url: str, **kwargs: object) -> curl_requests.Response:
-        last_exc: CurlError | None = None
+    def _request(self, method: str, url: str, **kwargs: object) -> Any:
+        last_exc: BaseException | None = None
         for idx, route in enumerate(list(self.routes)):
             client = self._client_for(route)
             try:
-                response = client.request(method, url, **kwargs)  # type: ignore[arg-type]
+                response = client.request(method, url, **kwargs)
                 if idx > 0:
                     # 备用链路成功，提升为本次会话及进程首选链路
                     self.routes.remove(route)
@@ -729,7 +792,7 @@ class _AutoProxyClient:
                     _SITE_PREFERRED_PROXY[self.site_id] = route
                     log.info("站点 %s 已自动切换至%s链路", self.site_id, route or "直连")
                 return response
-            except CurlError as exc:
+            except _http_error_types() as exc:
                 last_exc = exc
                 if idx + 1 < len(self.routes):
                     nxt = self.routes[idx + 1]

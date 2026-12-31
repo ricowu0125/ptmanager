@@ -4,7 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any, Callable
 
-from curl_cffi import CurlError
+import httpx
+
+try:
+    from curl_cffi import CurlError
+except ImportError:  # 旧镜像热更新尚未补装 curl_cffi 时的平滑兼容
+    CurlError = OSError  # type: ignore[assignment,misc]
 
 from ptmanager.config import AppConfig, SiteConfig
 from ptmanager.db import Database
@@ -83,7 +88,7 @@ class CheckinService:
             else:
                 with adapter.open_client() as client:
                     status, message = adapter.checkin(client)
-        except (SiteError, CurlError, OSError) as exc:
+        except (SiteError, CurlError, httpx.HTTPError, OSError) as exc:
             return "failed", f"请求失败：{exc}", True
         return status, message, True
 

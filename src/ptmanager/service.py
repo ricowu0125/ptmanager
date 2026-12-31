@@ -52,7 +52,20 @@ from ptmanager.ui import (
     render_status_card,
     render_step_results,
 )
-from ptmanager.updater import UpdateResult, Updater, current_revision, current_subject, pythonpath_for, restart_process
+from ptmanager.updater import (
+    UpdateError,
+    UpdateResult,
+    Updater,
+    _UPDATE_LOCK,
+    active_code_root,
+    current_revision,
+    current_subject,
+    find_missing_dependencies,
+    install_missing_dependencies,
+    pythonpath_for,
+    restart_process,
+    update_busy,
+)
 
 log = logging.getLogger("ptmanager")
 
@@ -481,14 +494,24 @@ def run_service(config_path: Path) -> None:
         return render_logs_card(text, count)
 
     def manual_update() -> BotReply:
+        if update_busy():
+            return render_notice_card("正在检查更新", "⏳", "后台正在检查或拉取更新，请稍候几秒后再看。")
         current = store.get()
         branch = current.update.branch or "当前分支"
-        notifier.send(f"⬆️ 正在检查 Git 更新（分支 {branch}），请稍候...")
-        result = Updater(current).run(manual=True)
-        if result.restart:
-            _arm_restart(store, db, notifier, restart_requested, result)
-        icon = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "error": "❌"}.get(result.level, "ℹ️")
-        return render_notice_card("代码热更新", icon, result.message)
+
+        def worker() -> None:
+            result = Updater(current).run(manual=True)
+            if result.restart:
+                _arm_restart(store, db, notifier, restart_requested, result)
+            icon = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "error": "❌"}.get(result.level, "ℹ️")
+            notifier.send(render_notice_card("代码热更新", icon, result.message))
+
+        threading.Thread(target=worker, name="ptmanager-update-cmd", daemon=True).start()
+        return render_notice_card(
+            "正在检查更新",
+            "⬆️",
+            f"正在后台检查并拉取更新（分支 {branch}），完成后会自动通知你；期间可正常使用其他命令。",
+        )
 
     def dispatch_intent(intent: str, data: dict, rich_holder: list[BotReply]) -> str | None:
         reply: BotReply | None = None
@@ -777,6 +800,7 @@ def run_service(config_path: Path) -> None:
         subj = current_subject(restarted_root)
         detail = f"{rev}：{subj}" if rev and subj else rev
         notifier.send(render_notice_card("热更新完成（未重启 Docker）", "🚀", f"当前版本：{detail or '最新'}"))
+    _start_dep_heal(store, db, notifier, restart_requested)
     last_revision = store.revision
     log.info("已启动。在 Telegram 里给机器人发 /help")
     try:
@@ -814,6 +838,56 @@ def run_service(config_path: Path) -> None:
         log.info("停止")
     finally:
         scheduler.shutdown(wait=False)
+
+
+def _start_dep_heal(
+    store: ConfigStore,
+    db: Database,
+    notifier: Notifier,
+    restart_requested: threading.Event,
+) -> None:
+    """启动后若检测到 pyproject.toml 有缺失依赖（例如从旧版热切换过来），后台用镜像/代理快速补装并热生效。"""
+    current = store.get()
+    root = active_code_root(current)
+    if root is None:
+        return
+    missing = find_missing_dependencies(root)
+    if not missing:
+        return
+
+    def worker() -> None:
+        if not _UPDATE_LOCK.acquire(blocking=False):
+            return
+        try:
+            installed = install_missing_dependencies(root, store.get())
+        except UpdateError as exc:
+            log.warning("启动自动补装依赖失败：%s", exc)
+            notifier.send(render_notice_card("依赖补装失败", "⚠️", f"{exc}\n可稍后发 /update 重试。"))
+            return
+        finally:
+            _UPDATE_LOCK.release()
+        if not installed:
+            return
+        detail = ", ".join(installed)
+        if pythonpath_for(root):
+            notifier.send(
+                render_notice_card(
+                    "依赖已补齐",
+                    "📦",
+                    f"已自动安装缺失依赖（{detail}），正在原地热切换启用...",
+                )
+            )
+            _arm_restart(
+                store,
+                db,
+                notifier,
+                restart_requested,
+                UpdateResult("ok", f"已安装 {detail}", restart=True, root=str(root)),
+            )
+        else:
+            notifier.send(render_notice_card("依赖已补齐", "📦", f"已自动安装缺失依赖（{detail}）。"))
+
+    threading.Thread(target=worker, name="ptmanager-dep-heal", daemon=True).start()
 
 
 def _health_job(

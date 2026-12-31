@@ -324,3 +324,133 @@ def test_github_updater_prefers_real_time_info_refs_over_cached_api(tmp_path):
     assert "bbbbbbb" in res.message
     assert "already latest" in res.message
     assert api_calls["n"] == 0
+
+
+def test_find_missing_dependencies_and_fast_pip_mirror_failover(tmp_path, monkeypatch):
+    from ptmanager.config import TelegramConfig
+    from ptmanager.updater import _pip_install, _pip_routes, find_missing_dependencies
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndependencies = [\n  "httpx>=0.27",\n  "nonexistent-pt-dep-xyz>=1.0",\n]\n',
+        encoding="utf-8",
+    )
+    assert find_missing_dependencies(proj) == ["nonexistent-pt-dep-xyz>=1.0"]
+
+    cfg = AppConfig(telegram=TelegramConfig(proxy="http://192.168.1.4:1082"))
+    routes = _pip_routes(cfg)
+    assert routes[0][0] == "清华 PyPI 镜像"
+    assert routes[1][0] == "代理官方 PyPI"
+    assert routes[2][0] == "阿里云 PyPI 镜像"
+    assert routes[3][0] == "官方 PyPI 直连"
+
+    # socks5 代理不应传给 pip（避免缺少 PySocks 报错），直接走镜像
+    cfg_socks = AppConfig(telegram=TelegramConfig(proxy="socks5://192.168.1.4:1080"))
+    assert all(label != "代理官方 PyPI" for label, *_ in _pip_routes(cfg_socks))
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        # 第一路清华镜像超时，第二路代理成功
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 45))
+        return subprocess.CompletedProcess(cmd, 0, stdout="Successfully installed", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    _pip_install(proj, cfg)
+    assert len(calls) == 2
+    assert "-e" not in calls[0]
+    assert "nonexistent-pt-dep-xyz>=1.0" in calls[0]
+    assert "--proxy" in calls[1]
+
+    # 依赖已全部满足时完全跳过 pip 调用
+    (proj / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndependencies = ["httpx>=0.27"]\n',
+        encoding="utf-8",
+    )
+    calls.clear()
+    _pip_install(proj, cfg)
+    assert calls == []
+
+
+def test_tarball_install_timeout_rolls_back_and_same_sha_heals_missing_deps(tmp_path):
+    import io
+    import tarfile
+    import httpx
+
+    def make_tar(ver: str, deps: str) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for rel, body in (
+                ("repo-main/src/ptmanager/__init__.py", f'__version__ = "{ver}"\n'),
+                ("repo-main/pyproject.toml", f'[project]\nname = "pt"\ndependencies = [{deps}]\n'),
+            ):
+                raw = body.encode("utf-8")
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(raw)
+                tf.addfile(info, io.BytesIO(raw))
+        return buf.getvalue()
+
+    checkout = tmp_path / "opt-pt"
+    (checkout / "src" / "ptmanager").mkdir(parents=True)
+    (checkout / "src" / "ptmanager" / "__init__.py").write_text('__version__ = "old"\n', encoding="utf-8")
+    (checkout / "pyproject.toml").write_text('[project]\nname = "pt"\ndependencies = ["httpx>=0.27"]\n', encoding="utf-8")
+    (checkout / ".ptmanager-release.json").write_text(
+        '{"sha": "1111111111111111111111111111111111111111", "subject": "old"}',
+        encoding="utf-8",
+    )
+
+    tar_new = make_tar("new", '"httpx>=0.27", "nonexistent-pt-dep-xyz>=1.0"')
+    sha_new = "2222222222222222222222222222222222222222"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/info/refs" in url:
+            return httpx.Response(200, text=f"003d{sha_new} refs/heads/main\n0000")
+        if "api.github.com" in url:
+            return httpx.Response(200, json={"sha": sha_new, "commit": {"message": "add dep"}})
+        if "codeload.github.com" in url:
+            return httpx.Response(200, content=tar_new)
+        return httpx.Response(404)
+
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        update=UpdateConfig(
+            enabled=True,
+            repository="https://github.com/ricowu0125/ptmanager.git",
+            branch="main",
+            checkout=str(checkout),
+        ),
+    )
+
+    def timeout_install(_root):
+        raise subprocess.TimeoutExpired(cmd=["pip"], timeout=45)
+
+    res = Updater(config, install=timeout_install, transport=httpx.MockTransport(handler)).run()
+    assert res.level == "error"
+    assert res.transient is True
+    assert "回滚" in res.message
+    # 超时后必须完整回滚，不能把新 pyproject.toml 残留在磁盘
+    assert 'old' in (checkout / "src" / "ptmanager" / "__init__.py").read_text(encoding="utf-8")
+    assert "nonexistent-pt-dep-xyz" not in (checkout / "pyproject.toml").read_text(encoding="utf-8")
+
+    # 即使已在最新 SHA，只要检测到缺失依赖，再次 /update 也会自动补装并触发热重启
+    (checkout / "pyproject.toml").write_text(
+        '[project]\nname = "pt"\ndependencies = ["nonexistent-pt-dep-xyz>=1.0"]\n',
+        encoding="utf-8",
+    )
+    (checkout / ".ptmanager-release.json").write_text(
+        f'{{"sha": "{sha_new}", "subject": "add dep"}}',
+        encoding="utf-8",
+    )
+    healed: list[str] = []
+    res2 = Updater(
+        config,
+        install=lambda r: healed.append(str(r)),
+        transport=httpx.MockTransport(handler),
+    ).run()
+    assert res2.restart is True
+    assert len(healed) == 1
+    assert "依赖" in res2.message or "切换到仓库代码" in res2.message

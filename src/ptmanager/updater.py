@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib
+import importlib.metadata
 import json
 import logging
 import os
@@ -10,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -22,7 +25,17 @@ log = logging.getLogger("ptmanager.updater")
 
 _RELEASE_META = ".ptmanager-release.json"
 _GITHUB_RE = re.compile(r"^/([^/]+)/([^/]+?)(?:\.git)?/?$")
+_DEP_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_PIP_MIRRORS = (
+    ("清华 PyPI 镜像", "https://pypi.tuna.tsinghua.edu.cn/simple", "pypi.tuna.tsinghua.edu.cn"),
+    ("阿里云 PyPI 镜像", "https://mirrors.aliyun.com/pypi/simple/", "mirrors.aliyun.com"),
+)
+_PROXY_ENV_KEYS = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "PIP_PROXY")
 _UPDATE_LOCK = threading.Lock()
+
+
+def update_busy() -> bool:
+    return _UPDATE_LOCK.locked()
 
 
 class UpdateError(RuntimeError):
@@ -121,7 +134,7 @@ class Updater:
 
     def __init__(self, config: AppConfig, *, install=None, transport: httpx.BaseTransport | None = None):
         self.config = config
-        self._install = install if install is not None else _pip_install
+        self._install = install if install is not None else (lambda root: _pip_install(root, self.config))
         self._transport = transport
 
     def run(self, *, manual: bool = False) -> UpdateResult:
@@ -167,12 +180,21 @@ class Updater:
             running_from(root),
         )
         if local and local == remote:
+            missing = find_missing_dependencies(root)
             if pythonpath_for(root) and not running_from(root):
-                if _deps_differ_from_image(root):
+                if missing or _deps_differ_from_image(root):
                     self._install(root)
                 return UpdateResult(
                     "ok",
                     f"已切换到仓库代码 {remote[:7]}：{subject}。正在原地热部署（无需重启 Docker）",
+                    restart=True,
+                    root=str(root),
+                )
+            if missing:
+                self._install(root)
+                return UpdateResult(
+                    "ok",
+                    f"已补齐缺失依赖（{', '.join(missing)}），正在原地热部署（无需重启 Docker）...",
                     restart=True,
                     root=str(root),
                 )
@@ -291,8 +313,9 @@ class Updater:
         last_response: httpx.Response | None = None
         for idx, active_proxy in enumerate(attempts):
             try:
+                connect_timeout = min(10.0, float(timeout))
                 with httpx.Client(
-                    timeout=timeout,
+                    timeout=httpx.Timeout(timeout, connect=connect_timeout),
                     follow_redirects=True,
                     proxy=None if self._transport is not None else (active_proxy or None),
                     trust_env=False,
@@ -343,6 +366,7 @@ class Updater:
             needs_install = bool(new_pyproject) and (
                 (old_pyproject and new_pyproject != old_pyproject)
                 or (not old_pyproject and _deps_differ_from_image(source))
+                or bool(find_missing_dependencies(source))
             )
 
             backup = tmp_path / "backup"
@@ -366,7 +390,7 @@ class Updater:
             if needs_install:
                 try:
                     self._install(root)
-                except UpdateError:
+                except (UpdateError, subprocess.TimeoutExpired, OSError) as exc:
                     for name in managed_names:
                         dst = root / name
                         if dst.exists():
@@ -377,7 +401,11 @@ class Updater:
                         saved = backup / name
                         if saved.exists():
                             shutil.move(str(saved), str(dst))
-                    raise
+                    if isinstance(exc, UpdateError):
+                        raise
+                    if isinstance(exc, subprocess.TimeoutExpired):
+                        raise UpdateError("安装依赖超时，已自动回滚", transient=True) from exc
+                    raise UpdateError(f"安装依赖失败，已自动回滚：{exc}") from exc
 
             meta = {"sha": sha, "subject": subject}
             (root / _RELEASE_META).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
@@ -424,12 +452,16 @@ class Updater:
             raise UpdateError(f"本地和远程已经分叉（本地 {local[:7]}，远程 {remote[:7]}），已跳过自动更新")
         changed = self._git(root, "diff", "--name-only", local, remote).stdout.splitlines()
         self._git(root, "merge", "--ff-only", remote_ref)
-        if "pyproject.toml" in changed:
+        if "pyproject.toml" in changed or find_missing_dependencies(root):
             try:
                 self._install(root)
-            except UpdateError:
+            except (UpdateError, subprocess.TimeoutExpired, OSError) as exc:
                 self._git(root, "reset", "--hard", local)
-                raise
+                if isinstance(exc, UpdateError):
+                    raise
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise UpdateError("安装依赖超时，已自动回滚", transient=True) from exc
+                raise UpdateError(f"安装依赖失败，已自动回滚：{exc}") from exc
         subject = self._git(root, "log", "-1", "--pretty=%s").stdout.strip()
         log.info("已拉取更新 %s -> %s (%d files): %s", local[:7], remote[:7], len(changed), subject)
         return UpdateResult(
@@ -661,14 +693,166 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _pip_install(root: Path) -> None:
-    result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-e", str(root)],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=300,
+def find_missing_dependencies(root: Path) -> list[str]:
+    """解析 pyproject.toml 的运行时依赖，只返回当前 Python 环境缺失或不满足版本的条目。"""
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return []
+    raw_deps = project.get("dependencies")
+    if not isinstance(raw_deps, list):
+        return []
+
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        Requirement = None  # type: ignore[assignment,misc]
+
+    missing: list[str] = []
+    for item in raw_deps:
+        spec = str(item or "").strip()
+        if not spec:
+            continue
+        if Requirement is not None:
+            try:
+                req = Requirement(spec)
+            except Exception:
+                req = None
+            if req is not None:
+                if req.marker and not req.marker.evaluate():
+                    continue
+                try:
+                    installed = importlib.metadata.version(req.name)
+                except importlib.metadata.PackageNotFoundError:
+                    missing.append(spec)
+                    continue
+                if req.specifier and not req.specifier.contains(installed, prereleases=True):
+                    missing.append(spec)
+                continue
+        match = _DEP_NAME_RE.match(spec)
+        if not match:
+            continue
+        try:
+            importlib.metadata.version(match.group(1))
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(spec)
+    return missing
+
+
+def active_code_root(config: AppConfig) -> Path | None:
+    checkout = resolve_checkout(config)
+    if checkout:
+        path = Path(checkout)
+        if (path / "pyproject.toml").is_file():
+            return path
+    for root in _candidate_roots():
+        if (root / "pyproject.toml").is_file():
+            return root
+    return None
+
+
+def install_missing_dependencies(root: Path, config: AppConfig | None = None) -> list[str]:
+    """只安装缺失的运行时依赖，自动在清华/阿里云镜像、配置代理和官方 PyPI 间快速切换。"""
+    missing = find_missing_dependencies(root)
+    if not missing:
+        return []
+    _pip_install(root, config, packages=missing)
+    return missing
+
+
+def _pip_routes(config: AppConfig | None) -> list[tuple[str, list[str], dict[str, str], int]]:
+    base_env = {k: v for k, v in os.environ.items() if k not in _PROXY_ENV_KEYS}
+    routes: list[tuple[str, list[str], dict[str, str], int]] = []
+    tsinghua_label, tsinghua_url, tsinghua_host = _PIP_MIRRORS[0]
+    routes.append(
+        (
+            tsinghua_label,
+            ["-i", tsinghua_url, "--trusted-host", tsinghua_host, "--timeout", "15", "--retries", "1"],
+            dict(base_env),
+            45,
+        )
     )
-    if result.returncode != 0:
+    proxy = _git_proxy(config) if config is not None else ""
+    if proxy and proxy.startswith(("http://", "https://")):
+        proxy_env = dict(base_env)
+        proxy_env["HTTP_PROXY"] = proxy
+        proxy_env["HTTPS_PROXY"] = proxy
+        routes.append(
+            (
+                "代理官方 PyPI",
+                ["--proxy", proxy, "--timeout", "20", "--retries", "1"],
+                proxy_env,
+                60,
+            )
+        )
+    aliyun_label, aliyun_url, aliyun_host = _PIP_MIRRORS[1]
+    routes.append(
+        (
+            aliyun_label,
+            ["-i", aliyun_url, "--trusted-host", aliyun_host, "--timeout", "15", "--retries", "1"],
+            dict(base_env),
+            45,
+        )
+    )
+    routes.append(
+        (
+            "官方 PyPI 直连",
+            ["--timeout", "20", "--retries", "1"],
+            dict(base_env),
+            60,
+        )
+    )
+    return routes
+
+
+def _pip_install(root: Path, config: AppConfig | None = None, *, packages: list[str] | None = None) -> None:
+    targets = find_missing_dependencies(root) if packages is None else list(packages)
+    if not targets:
+        log.debug("依赖已全部满足，跳过 pip 安装")
+        return
+
+    base_cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--no-cache-dir",
+        "--disable-pip-version-check",
+        "--prefer-binary",
+    ]
+    errors: list[str] = []
+    for label, extra_args, env, sub_timeout in _pip_routes(config):
+        log.info("正在通过%s安装缺失依赖：%s", label, ", ".join(targets))
+        try:
+            result = subprocess.run(
+                [*base_cmd, *extra_args, *targets],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=sub_timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            log.warning("%s安装依赖超时（%ds），尝试下一镜像/链路", label, sub_timeout)
+            errors.append(f"{label}超时")
+            continue
+        except OSError as exc:
+            errors.append(f"{label}失败：{exc}")
+            continue
+        if result.returncode == 0:
+            importlib.invalidate_caches()
+            log.info("通过%s成功安装依赖：%s", label, ", ".join(targets))
+            return
         detail = (result.stderr or result.stdout or "安装依赖失败").strip()
-        raise UpdateError(detail[-500:])
+        tail = detail.splitlines()[-1] if detail else "安装失败"
+        log.warning("%s安装依赖失败：%s", label, tail[:240])
+        errors.append(f"{label}：{tail[:160]}")
+
+    summary = "；".join(errors) if errors else "安装依赖失败"
+    raise UpdateError(f"安装依赖失败（{', '.join(targets)}）：{summary[-420:]}", transient=True)
