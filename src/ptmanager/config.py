@@ -59,15 +59,26 @@ class WebConfig(BaseModel):
     port: int = Field(default=8787, ge=1, le=65535)
 
 
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/122.0.0.0 Safari/537.36 ptmanager/0.1"
+)
+
+
 class HttpConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
     timeout_seconds: float = Field(default=20, gt=0, le=120)
     proxy: str = ""
-    user_agent: str = (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/122.0.0.0 Safari/537.36 ptmanager/0.1"
-    )
+    user_agent: str = DEFAULT_USER_AGENT
+    impersonate: str = "chrome"
+
+    @field_validator("impersonate", mode="before")
+    @classmethod
+    def clean_impersonate(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value).replace("\n", "").replace("\r", "").strip()
 
 
 class SchedulerConfig(BaseModel):
@@ -335,6 +346,7 @@ class SiteConfig(BaseModel):
     cookie: str = ""
     proxy: str = ""
     user_agent: str = ""
+    impersonate: str = ""
     checkin: CheckinSiteConfig = Field(default_factory=CheckinSiteConfig)
     search: SearchSiteConfig = Field(default_factory=SearchSiteConfig)
 
@@ -355,7 +367,7 @@ class SiteConfig(BaseModel):
     def clean_site_cookie(cls, value: object) -> str:
         return clean_cookie(value)
 
-    @field_validator("proxy", "user_agent", mode="before")
+    @field_validator("proxy", "user_agent", "impersonate", mode="before")
     @classmethod
     def clean_text(cls, value: object) -> str:
         if value is None:

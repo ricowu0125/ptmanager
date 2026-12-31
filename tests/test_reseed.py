@@ -361,7 +361,8 @@ def test_reseed_dedupes_cross_seeded_groups_and_skips_same_tracker_domain(tmp_pa
 
 
 def test_reseed_size_prefilter_and_auto_proxy_failover(tmp_path):
-    import httpx
+    from types import SimpleNamespace
+    from curl_cffi.requests import exceptions as curl_exc
     from ptmanager.models import FileNode, LocalTorrent, SearchHit
     from ptmanager.reseed import _filter_hits_by_size
     from ptmanager.sites.nexusphp import _SITE_PREFERRED_PROXY, _AutoProxyClient
@@ -410,8 +411,8 @@ def test_reseed_size_prefilter_and_auto_proxy_failover(tmp_path):
         def request(self, method, url, **_kw):
             tried.append(self.proxy)
             if self.proxy is None:
-                raise httpx.ConnectTimeout("timeout")
-            return httpx.Response(200, text="ok")
+                raise curl_exc.ConnectTimeout("timeout")
+            return SimpleNamespace(status_code=200, text="ok", content=b"ok", headers={}, url=url)
 
         def close(self):
             pass

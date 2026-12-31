@@ -45,6 +45,7 @@ data_dir: "./data"
 http:
   timeout_seconds: 20
   proxy: ""
+  impersonate: "chrome"    # curl_cffi 浏览器 TLS/HTTP2 指纹伪装目标（留空可关闭）
   user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 ptmanager/0.1"
 
 update:

@@ -1,10 +1,86 @@
-import httpx
+from __future__ import annotations
+
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+from urllib.parse import urlparse
+
+from curl_cffi.requests import exceptions as curl_exc
 
 from ptmanager.checkin import CheckinService
-from ptmanager.config import AppConfig, CheckinConfig, SiteConfig
+from ptmanager.config import AppConfig, CheckinConfig, CheckinSiteConfig, HttpConfig, SiteConfig
 from ptmanager.db import Database
-from ptmanager.sites.nexusphp import classify_checkin, parse_search_results
+from ptmanager.sites.nexusphp import (
+    NexusPHPAdapter,
+    SiteError,
+    _cookie_domain,
+    _curl_timeout,
+    _normalize_proxy,
+    classify_checkin,
+    parse_search_results,
+)
 from ptmanager.textutil import decode_body
+
+
+@dataclass
+class _FakeRequest:
+    method: str
+    url_text: str
+    headers: dict[str, str]
+    params: dict[str, str] | None = None
+    data: object = None
+
+    @property
+    def host(self) -> str:
+        return urlparse(self.url_text).hostname or ""
+
+    @property
+    def path(self) -> str:
+        return urlparse(self.url_text).path or "/"
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        status_code: int,
+        text: str = "",
+        *,
+        url: str = "",
+        headers: dict[str, str] | None = None,
+    ):
+        self.status_code = status_code
+        self.content = text.encode("utf-8")
+        self.url = url
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+
+class _FakeClient:
+    def __init__(self, handler):
+        self._handler = handler
+
+    def get(self, url: str, *, params=None, headers=None, cookies=None):
+        req = _FakeRequest(
+            "GET",
+            url,
+            {k.lower(): v for k, v in (headers or {}).items()},
+            params=params,
+        )
+        resp = self._handler(req)
+        if not resp.url:
+            resp.url = url
+        return resp
+
+    def post(self, url: str, *, data=None, headers=None, cookies=None):
+        req = _FakeRequest(
+            "POST",
+            url,
+            {k.lower(): v for k, v in (headers or {}).items()},
+            data=data,
+        )
+        resp = self._handler(req)
+        if not resp.url:
+            resp.url = url
+        return resp
 
 
 def test_classify_already_before_success_words_and_login_page():
@@ -47,12 +123,12 @@ def test_checkin_sends_cookie_and_skips_empty_or_example(tmp_path):
     db = Database(tmp_path / "pt.db")
     seen = {}
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: _FakeRequest) -> _FakeResponse:
         seen["cookie"] = request.headers["cookie"]
-        seen["path"] = request.url.path
-        return httpx.Response(200, text="<html>签到成功，本次签到获得 10</html>")
+        seen["path"] = request.path
+        return _FakeResponse(200, text="<html>签到成功，本次签到获得 10</html>")
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = _FakeClient(handler)
     results = CheckinService(config, db, client_factory=lambda _site: client).run()
     assert seen == {"cookie": "uid=1", "path": "/attendance.php"}
     text = " ".join(item.message for item in results)
@@ -71,7 +147,7 @@ def test_non_ascii_cookie_reports_clean_site_error_instead_of_crashing(tmp_path)
         checkin=CheckinConfig(pause_seconds=0),
     )
     db = Database(tmp_path / "pt.db")
-    client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text="签到成功")))
+    client = _FakeClient(lambda _req: _FakeResponse(200, text="签到成功"))
     results = CheckinService(config, db, client_factory=lambda _site: client).run()
     text = "\n".join(item.message for item in results)
     assert "坏Cookie站：签到失败" in text
@@ -90,22 +166,16 @@ def test_checkin_404_falls_back_to_homepage_keepalive_and_cleans_noisy_excerpt(t
     )
     db = Database(tmp_path / "pt.db")
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        path = request.url.path
-        if host == "aud.local":
-            if path == "/attendance.php":
-                return httpx.Response(404, text="Not Found")
-            return httpx.Response(200, text='<a href="userdetails.php?id=1">me</a><a href="logout.php">out</a>')
-        if host == "exp.local":
-            if path == "/attendance.php":
-                return httpx.Response(404, text="Not Found")
-            return httpx.Response(
-                200,
-                text="请先登录",
-                request=httpx.Request("GET", "https://exp.local/login.php"),
-            )
-        return httpx.Response(
+    def handler(request: _FakeRequest) -> _FakeResponse:
+        if request.host == "aud.local":
+            if request.path == "/attendance.php":
+                return _FakeResponse(404, text="Not Found")
+            return _FakeResponse(200, text='<a href="userdetails.php?id=1">me</a><a href="logout.php">out</a>')
+        if request.host == "exp.local":
+            if request.path == "/attendance.php":
+                return _FakeResponse(404, text="Not Found")
+            return _FakeResponse(200, text="请先登录", url="https://exp.local/login.php")
+        return _FakeResponse(
             200,
             text=(
                 "魔力值 [ 使用 ]: 1,123,231.1 (签到已得70) 做种积分： 1045123.7 分享率： 7.378 "
@@ -114,7 +184,7 @@ def test_checkin_404_falls_back_to_homepage_keepalive_and_cleans_noisy_excerpt(t
             ),
         )
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = _FakeClient(handler)
     results = CheckinService(config, db, client_factory=lambda _site: client).run()
     by_text = "\n".join(item.message for item in results)
     assert "观众：签到成功。已访问首页保活（该站点无独立签到页）" in by_text
@@ -127,9 +197,6 @@ def test_checkin_404_falls_back_to_homepage_keepalive_and_cleans_noisy_excerpt(t
 
 
 def test_script_comment_unlogged_text_and_banner_ratio_and_search_captcha(tmp_path):
-    from ptmanager.config import HttpConfig
-    from ptmanager.sites.nexusphp import NexusPHPAdapter, SiteError, classify_checkin
-
     # 1. 页面内联 <script> 注释含「未登录」，但页面有 logout.php：绝不应误判为未登录
     aud_html = (
         "<html><head><script>/* 登录用户跨设备一致；未登录 / 无偏好时默认显示 */</script></head>"
@@ -138,26 +205,26 @@ def test_script_comment_unlogged_text_and_banner_ratio_and_search_captcha(tmp_pa
     site = SiteConfig(id="aud", name="Audiences", url="https://aud.test", cookie="c=1")
     adapter = NexusPHPAdapter(site, HttpConfig())
 
-    def aud_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/attendance.php":
-            return httpx.Response(404, text="Not Found")
-        if request.url.path == "/index.php":
-            return httpx.Response(200, text=aud_html)
-        if request.url.path == "/torrents.php":
-            return httpx.Response(200, text="<html><body>错误 搜索人机验证未通过或验证接口超时</body></html>")
-        return httpx.Response(404)
+    def aud_handler(request: _FakeRequest) -> _FakeResponse:
+        if request.path == "/attendance.php":
+            return _FakeResponse(404, text="Not Found")
+        if request.path == "/index.php":
+            return _FakeResponse(200, text=aud_html)
+        if request.path == "/torrents.php":
+            return _FakeResponse(200, text="<html><body>错误 搜索人机验证未通过或验证接口超时</body></html>")
+        return _FakeResponse(404)
 
-    with httpx.Client(transport=httpx.MockTransport(aud_handler)) as client:
-        status, msg = adapter.checkin(client)
-        assert status == "ok"
-        assert "首页保活" in msg
+    client = _FakeClient(aud_handler)
+    status, msg = adapter.checkin(client)
+    assert status == "ok"
+    assert "首页保活" in msg
 
-        # 3. 搜索触发人机验证应明确报错，而非静默返回空列表
-        try:
-            adapter.search(client, "Whiplash")
-            raise AssertionError("应当抛出人机验证 SiteError")
-        except SiteError as exc:
-            assert "人机验证" in str(exc)
+    # 3. 搜索触发人机验证应明确报错，而非静默返回空列表
+    try:
+        adapter.search(client, "Whiplash")
+        raise AssertionError("应当抛出人机验证 SiteError")
+    except SiteError as exc:
+        assert "人机验证" in str(exc)
 
     # 2. 公告栏里「分享率」出现在「签到成功」之前时，不得把「签到成功」正文截断，也不把公告带进去
     pthome_html = (
@@ -169,3 +236,150 @@ def test_script_comment_unlogged_text_and_banner_ratio_and_search_captcha(tmp_pa
     assert st == "ok"
     assert "签到成功" in detail
     assert "盒子规则" not in detail
+
+
+def test_checkin_curl_cffi_real_session_impersonate_cookies_and_post(tmp_path):
+    records: list[dict[str, object]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            records.append(
+                {
+                    "method": "GET",
+                    "path": self.path,
+                    "cookies": self.headers.get_all("Cookie") or [],
+                    "ua": self.headers.get("User-Agent", ""),
+                    "sec_ch_ua": self.headers.get("sec-ch-ua", ""),
+                    "referer": self.headers.get("Referer", ""),
+                    "accept_lang": self.headers.get("Accept-Language", ""),
+                }
+            )
+            if self.path == "/attendance.php":
+                # 模拟 404 同时下发 Set-Cookie，验证切到 /index.php 保活时不会发出重复 Cookie 头
+                self.send_response(404)
+                self.send_header("Set-Cookie", "sid=fresh123; Path=/")
+                self.end_headers()
+                self.wfile.write(b"Not Found")
+                return
+            if self.path == "/index.php":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b'<a href="logout.php">out</a><a href="userdetails.php?id=1">me</a>')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8")
+            records.append(
+                {
+                    "method": "POST",
+                    "path": self.path,
+                    "cookies": self.headers.get_all("Cookie") or [],
+                    "ua": self.headers.get("User-Agent", ""),
+                    "body": body,
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write('{"status": 1, "message": "签到成功，获得 15 魔力"}'.encode("utf-8"))
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        site_get = SiteConfig(
+            id="s_get",
+            name="Get站",
+            url=base,
+            cookie="c_secure_uid=42; c_secure_pass=abc==",
+        )
+        site_post = SiteConfig(
+            id="s_post",
+            name="Post站",
+            url=base,
+            cookie="uid=7",
+            user_agent="CustomBrowser/9.9",
+            checkin=CheckinSiteConfig(method="POST", path="/ajax.php", body={"action": "attendance"}),
+        )
+        config = AppConfig(
+            data_dir=str(tmp_path),
+            sites=[site_get, site_post],
+            checkin=CheckinConfig(pause_seconds=0),
+        )
+        db = Database(tmp_path / "pt.db")
+        results = CheckinService(config, db).run()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    by_text = "\n".join(item.message for item in results)
+    assert "Get站：签到成功。已访问首页保活" in by_text
+    assert "Post站：签到成功" in by_text
+
+    by_path = {str(rec["path"]): rec for rec in records}
+    att = by_path["/attendance.php"]
+    idx = by_path["/index.php"]
+    ajax = by_path["/ajax.php"]
+
+    # 默认走 curl_cffi Chrome 指纹，不覆盖为 ptmanager/0.1 UA，并带 sec-ch-ua
+    assert "ptmanager/" not in str(att["ua"])
+    assert "Chrome/" in str(att["ua"])
+    assert "Chromium" in str(att["sec_ch_ua"])
+    assert att["cookies"] == ["c_secure_uid=42; c_secure_pass=abc=="]
+
+    # 收到 Set-Cookie 后继续访问首页保活：仅发一个 Cookie 头，且合并了原 Cookie 与新 Set-Cookie
+    assert len(idx["cookies"]) == 1
+    idx_cookie = idx["cookies"][0]
+    assert "c_secure_uid=42" in idx_cookie
+    assert "c_secure_pass=abc==" in idx_cookie
+    assert "sid=fresh123" in idx_cookie
+
+    # 单站显式配置的 user_agent 与 POST body 生效
+    assert ajax["ua"] == "CustomBrowser/9.9"
+    assert ajax["body"] == "action=attendance"
+    assert ajax["cookies"] == ["uid=7"]
+
+
+def test_curl_cffi_helpers_and_error_wrapping(tmp_path):
+    assert _normalize_proxy("socks5://127.0.0.1:1080") == "socks5h://127.0.0.1:1080"
+    assert _normalize_proxy("socks5h://127.0.0.1:1080") == "socks5h://127.0.0.1:1080"
+    assert _normalize_proxy("http://127.0.0.1:7890") == "http://127.0.0.1:7890"
+    assert _normalize_proxy(None) is None
+
+    assert _curl_timeout(20, connect_cap=8.0) == (8.0, 12.0)
+    assert _curl_timeout(5, connect_cap=8.0) == 5.0
+
+    assert _cookie_domain("https://hdhome.org") == "hdhome.org"
+    assert _cookie_domain("https://www.hdhome.org") == "hdhome.org"
+    assert _cookie_domain("https://kp.m-team.cc") == "kp.m-team.cc"
+    assert _cookie_domain("http://127.0.0.1:8080") == ""
+    assert _cookie_domain("http://localhost:8080") == ""
+
+    off_site = SiteConfig(id="off", name="关指纹", url="https://off.local", cookie="uid=1", impersonate="none")
+    off_adapter = NexusPHPAdapter(off_site, HttpConfig())
+    assert off_adapter._impersonate() is None
+    assert "User-Agent" in off_adapter._headers()
+
+    site = SiteConfig(id="boom", name="超时站", url="https://boom.local", cookie="uid=1")
+    config = AppConfig(
+        data_dir=str(tmp_path),
+        sites=[site],
+        checkin=CheckinConfig(pause_seconds=0),
+    )
+    db = Database(tmp_path / "pt.db")
+
+    class _BoomClient:
+        def get(self, *_args, **_kwargs):
+            raise curl_exc.ConnectTimeout("connect timed out")
+
+    results = CheckinService(config, db, client_factory=lambda _site: _BoomClient()).run()
+    assert any("超时站：签到失败" in item.message and "connect timed out" in item.message for item in results)

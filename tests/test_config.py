@@ -20,6 +20,7 @@ def test_example_config_loads():
     assert config.llm.model == "deepseek-flash"
     assert config.update.enabled is True
     assert config.update.repository == "https://github.com/ricowu0125/ptmanager.git"
+    assert config.http.impersonate == "chrome"
     assert config.qbittorrent.enforce_subfolder is True
     assert config.qbittorrent.tidy_orphans is True
 

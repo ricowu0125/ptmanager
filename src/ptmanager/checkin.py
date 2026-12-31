@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import time
-from typing import Callable
+from typing import Any, Callable
 
-import httpx
+from curl_cffi import CurlError
 
 from ptmanager.config import AppConfig, SiteConfig
 from ptmanager.db import Database
@@ -25,7 +25,7 @@ class CheckinService:
         self,
         config: AppConfig,
         db: Database,
-        client_factory: Callable[[SiteConfig], httpx.Client] | None = None,
+        client_factory: Callable[[SiteConfig], Any] | None = None,
     ):
         self.config = config
         self.db = db
@@ -83,7 +83,7 @@ class CheckinService:
             else:
                 with adapter.open_client() as client:
                     status, message = adapter.checkin(client)
-        except (SiteError, httpx.HTTPError, OSError) as exc:
+        except (SiteError, CurlError, OSError) as exc:
             return "failed", f"请求失败：{exc}", True
         return status, message, True
 
