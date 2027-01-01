@@ -23,6 +23,7 @@ from ptmanager.naming import (
     VIDEO_SUFFIXES,
     is_disc_folder,
     plan_layout,
+    split_movie_pack,
 )
 from ptmanager.paths import in_download_dir, map_save_path, split_rel, split_tags
 from ptmanager.tmdb import Identity, TmdbError
@@ -181,31 +182,97 @@ class LibraryService:
                 self._mark(qb, infohash, ok=True, dry_run=dry_run)
                 log.info("跳过已硬链接任务《%s》：全部视频已在目标目录存在同 inode", name)
                 return "already_linked", []
+        pack_entries = split_movie_pack(name, prepared.files)
+        if pack_entries is not None:
+            return self._link_pack(
+                qb,
+                infohash,
+                name,
+                pack_entries,
+                root,
+                dry_run=dry_run,
+                inodes=inodes,
+                record_inode=record_inode,
+            )
+
+        ok, messages = self._link_group(
+            name,
+            prepared.files,
+            root,
+            dry_run=dry_run,
+            inodes=inodes,
+            record_inode=record_inode,
+        )
+        self._mark(qb, infohash, ok=ok, dry_run=dry_run)
+        return ("ready" if ok else "files"), messages
+
+    def _link_pack(
+        self,
+        qb,
+        infohash: str,
+        pack_name: str,
+        entries: list[tuple[str, list[tuple[Path, str, int]]]],
+        root: Path,
+        *,
+        dry_run: bool,
+        inodes: set[tuple[int, int]] | None,
+        record_inode,
+    ) -> tuple[str, list[StepResult]]:
+        log.info("识别为多部电影合集《%s》，共 %d 部影片，逐部刮削硬链接", pack_name, len(entries))
+        all_messages: list[StepResult] = []
+        any_failed = False
+        for entry_name, entry_files in entries:
+            entry_videos = [(src, rel) for src, rel, _ in entry_files if Path(rel).suffix.lower() in VIDEO_SUFFIXES]
+            if inodes is not None and entry_videos and _all_in_inodes(entry_videos, inodes):
+                continue
+            ok, msgs = self._link_group(
+                entry_name,
+                entry_files,
+                root,
+                dry_run=dry_run,
+                inodes=inodes,
+                record_inode=record_inode,
+            )
+            all_messages.extend(msgs)
+            if not ok:
+                any_failed = True
+        self._mark(qb, infohash, ok=not any_failed, dry_run=dry_run)
+        if not all_messages:
+            all_messages.append(StepResult("info", f"《{pack_name}》合集硬链接已存在"))
+        return ("files" if any_failed else "ready"), all_messages
+
+    def _link_group(
+        self,
+        name: str,
+        files: list[tuple[Path, str, int]],
+        root: Path,
+        *,
+        dry_run: bool,
+        inodes: set[tuple[int, int]] | None,
+        record_inode,
+    ) -> tuple[bool, list[StepResult]]:
         try:
-            identity = self.identifier.identify(name, [rel for _, rel, _ in prepared.files])
+            identity = self.identifier.identify(name, [rel for _, rel, _ in files])
         except TmdbError as exc:
-            self._mark(qb, infohash, ok=False, dry_run=dry_run)
-            return "files", [StepResult("error", f"《{name}》未硬链接：{exc}")]
+            return False, [StepResult("error", f"《{name}》未硬链接：{exc}")]
         if not isinstance(identity, Identity):
-            self._mark(qb, infohash, ok=False, dry_run=dry_run)
-            return "files", [StepResult("error", f"《{name}》未硬链接：识别结果无效")]
+            return False, [StepResult("error", f"《{name}》未硬链接：识别结果无效")]
         layout = plan_layout(
             root,
             kind=identity.kind,
             title=identity.title,
             year=identity.year,
-            files=[(src, rel) for src, rel, _ in prepared.files],
+            files=[(src, rel) for src, rel, _ in files],
         )
         if isinstance(layout, str):
-            self._mark(qb, infohash, ok=False, dry_run=dry_run)
-            return "files", [StepResult("error", f"《{name}》未硬链接：{layout}")]
+            return False, [StepResult("error", f"《{name}》未硬链接：{layout}")]
         messages: list[StepResult] = []
         if identity.fallback:
             messages.append(StepResult("warn", f"《{name}》没有中文名，目录使用「{identity.title}」"))
         failed = False
         created_items: list[Path] = []
         created_videos: list[tuple[Path, Path]] = []
-        disc_folder = is_disc_folder([rel for _, rel, _ in prepared.files])
+        disc_folder = is_disc_folder([rel for _, rel, _ in files])
         for item in layout:
             src_key = _file_inode(item.src)
             if inodes is not None and src_key is not None and src_key in inodes:
@@ -232,14 +299,12 @@ class LibraryService:
                     StepResult("ok", f"{verb}《{identity.title}》：共 {len(created_items)} 个文件（含原盘/多集）")
                 )
         if failed:
-            self._mark(qb, infohash, ok=False, dry_run=dry_run)
-            return "files", messages
-        self._mark(qb, infohash, ok=True, dry_run=dry_run)
+            return False, messages
         if not dry_run and self.subtitles is not None and self.config.subtitles.enabled and created_videos:
             messages.extend(self._ensure_subtitles(identity, created_videos))
         if not messages:
             messages.append(StepResult("info", f"《{identity.title}》硬链接已存在"))
-        return "ready", messages
+        return True, messages
 
     def _ensure_subtitles(self, identity: Identity, videos: list[tuple[Path, Path]]) -> list[StepResult]:
         downloaded: list[tuple[str, str]] = []

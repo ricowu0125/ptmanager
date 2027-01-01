@@ -413,13 +413,19 @@ class NexusPHPAdapter:
             response = client.get(url, params=params, **kwargs)
         except _http_error_types() as exc:
             raise SiteError(f"搜索失败：{exc}") from exc
+        html = decode_body(response.content, response.headers.get("content-type", ""))
+        if response.status_code >= 400:
+            if _looks_like_cf_challenge(html):
+                raise SiteError(
+                    f"HTTP {response.status_code}（触发 Cloudflare 验证，可能是代理 IP 被拦截或 cf_clearance 过期）"
+                )
+            raise SiteError(f"搜索返回 HTTP {response.status_code}")
         if "login.php" in str(response.url):
             raise SiteError("搜索时未登录，Cookie 无效或已过期")
-        html = decode_body(response.content, response.headers.get("content-type", ""))
         hits = parse_search_results(html, self.site.id, site_name=self.site.name)
         if not hits:
             text = html_to_text(html)
-            if _has_any(text, ("人机验证", "搜索人机验证", "请先通过验证", "captcha")):
+            if _has_any(text, ("人机验证", "搜索人机验证", "请先通过验证", "captcha")) or _looks_like_cf_challenge(html):
                 raise SiteError("站点搜索触发人机验证，无法自动检索，请在浏览器里访问站点完成验证")
         return hits
 
@@ -434,6 +440,8 @@ class NexusPHPAdapter:
             response = client.get(url, **kwargs)
         except _http_error_types() as exc:
             raise SiteError(f"下载种子失败：{exc}") from exc
+        if response.status_code >= 400:
+            raise SiteError(f"下载种子失败：HTTP {response.status_code}")
         if "login.php" in str(response.url) or not response.content.startswith(b"d"):
             raise SiteError(f"站点 {self.site.name} 没有返回种子文件，可能是登录失效或没有下载权限")
         return response.content
@@ -497,6 +505,14 @@ def _has_auth_markers(html: str) -> bool:
     if "action=\"takelogin.php\"" in lowered or "action='takelogin.php'" in lowered:
         return False
     return any(marker in lowered for marker in ("logout.php", "userdetails.php", "usercp.php", "mybonus.php"))
+
+
+def _looks_like_cf_challenge(html: str) -> bool:
+    lowered = html.lower()
+    return any(
+        marker in lowered
+        for marker in ("just a moment...", "cf_chl_opt", "challenge-platform", "attention required! | cloudflare")
+    )
 
 
 def _clean_checkin_excerpt(text: str, anchor: str) -> str:
@@ -781,17 +797,11 @@ class _AutoProxyClient:
 
     def _request(self, method: str, url: str, **kwargs: object) -> Any:
         last_exc: BaseException | None = None
+        last_response: Any = None
         for idx, route in enumerate(list(self.routes)):
             client = self._client_for(route)
             try:
                 response = client.request(method, url, **kwargs)
-                if idx > 0:
-                    # 备用链路成功，提升为本次会话及进程首选链路
-                    self.routes.remove(route)
-                    self.routes.insert(0, route)
-                    _SITE_PREFERRED_PROXY[self.site_id] = route
-                    log.info("站点 %s 已自动切换至%s链路", self.site_id, route or "直连")
-                return response
             except _http_error_types() as exc:
                 last_exc = exc
                 if idx + 1 < len(self.routes):
@@ -803,5 +813,27 @@ class _AutoProxyClient:
                         exc,
                         nxt or "直连",
                     )
+                continue
+            # 某条链路返回 403/503（如代理 IP 触发 Cloudflare 盾）时，不要把它固化为首选，先尝试另一条链路
+            if response.status_code in {403, 503} and idx + 1 < len(self.routes):
+                last_response = response
+                nxt = self.routes[idx + 1]
+                log.debug(
+                    "站点 %s 经 %s 返回 HTTP %d，尝试切换 %s",
+                    self.site_id,
+                    route or "直连",
+                    response.status_code,
+                    nxt or "直连",
+                )
+                continue
+            if idx > 0 and response.status_code < 400:
+                # 备用链路成功，提升为本次会话及进程首选链路
+                self.routes.remove(route)
+                self.routes.insert(0, route)
+                _SITE_PREFERRED_PROXY[self.site_id] = route
+                log.info("站点 %s 已自动切换至%s链路", self.site_id, route or "直连")
+            return response
+        if last_response is not None:
+            return last_response
         assert last_exc is not None
         raise last_exc

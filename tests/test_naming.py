@@ -119,3 +119,46 @@ def test_extended_video_subtitle_formats_and_dvd_video_ts_layout():
     assert not isinstance(dvd_plan, str)
     assert dvd_plan[0].dest == root / "霸王别姬 (1993)" / "VIDEO_TS" / "VIDEO_TS.IFO"
     assert dvd_plan[1].dest == root / "霸王别姬 (1993)" / "VIDEO_TS" / "VTS_01_1.VOB"
+
+
+def test_split_movie_pack_handles_trilogy_and_ignores_single_movie_with_extras():
+    from ptmanager.naming import split_movie_pack
+
+    trilogy = [
+        (Path("/down/1.mkv"), "Infernal.Affairs.Trilogy.2002-2003/Infernal.Affairs.2002.2160p/Infernal.Affairs.2002.2160p.mkv", 21_000),
+        (Path("/down/2.mkv"), "Infernal.Affairs.Trilogy.2002-2003/Infernal.Affairs.II.2003.2160p/Infernal.Affairs.II.2003.2160p.mkv", 25_000),
+        (Path("/down/3.mkv"), "Infernal.Affairs.Trilogy.2002-2003/Infernal.Affairs.III.2003.2160p/Infernal.Affairs.III.2003.2160p.mkv", 24_000),
+    ]
+    split = split_movie_pack("Infernal.Affairs.Trilogy.2002-2003.2160p.BluRay.x265.10bit.DTS-WiKi", trilogy)
+    assert split is not None
+    assert len(split) == 3
+    assert [entry_name for entry_name, _ in split] == [
+        "Infernal.Affairs.2002.2160p",
+        "Infernal.Affairs.II.2003.2160p",
+        "Infernal.Affairs.III.2003.2160p",
+    ]
+
+    # 扁平三部曲目录（含同名前缀外挂字幕）
+    flat_trilogy = [
+        (Path("/down/a.mkv"), "Matrix.Trilogy.1999-2003/The.Matrix.1999.mkv", 20_000),
+        (Path("/down/a.srt"), "Matrix.Trilogy.1999-2003/The.Matrix.1999.zh.srt", 100),
+        (Path("/down/b.mkv"), "Matrix.Trilogy.1999-2003/The.Matrix.Reloaded.2003.mkv", 22_000),
+    ]
+    flat_split = split_movie_pack("Matrix.Trilogy.1999-2003", flat_trilogy)
+    assert flat_split is not None
+    assert len(flat_split) == 2
+    assert len(flat_split[0][1]) == 2  # 主视频 + 对应字幕
+    assert len(flat_split[1][1]) == 1
+
+    # 单电影带花絮或 CD1/CD2 不得被误拆为合集
+    with_extra = [
+        (Path("/down/main.mkv"), "Inception.2010/Inception.2010.mkv", 20_000),
+        (Path("/down/extra.mkv"), "Inception.2010/Featurette.mkv", 500),
+    ]
+    assert split_movie_pack("Inception.2010.2160p", with_extra) is None
+
+    two_cds = [
+        (Path("/down/cd1.mkv"), "Titanic.1997/Titanic.1997.CD1.mkv", 10_000),
+        (Path("/down/cd2.mkv"), "Titanic.1997/Titanic.1997.CD2.mkv", 10_000),
+    ]
+    assert split_movie_pack("Titanic.1997.1080p", two_cds) is None

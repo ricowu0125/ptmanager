@@ -261,3 +261,52 @@ def test_torrents_outside_configured_download_dir_are_completely_ignored(tmp_pat
     assert fake.torrent("app1")["tags"] == ""
     assert fake.torrent("sib1")["tags"] == ""
     assert any("没有新的已完成任务" in item.message for item in results)
+
+
+def test_trilogy_movie_pack_hardlinks_each_movie_into_its_own_folder(tmp_path):
+    save = tmp_path / "down"
+    root = tmp_path / "library"
+    root.mkdir()
+    p1 = "Infernal.Affairs.Trilogy.2002-2003.2160p/Infernal.Affairs.2002.2160p/Infernal.Affairs.2002.2160p.mkv"
+    p2 = "Infernal.Affairs.Trilogy.2002-2003.2160p/Infernal.Affairs.II.2003.2160p/Infernal.Affairs.II.2003.2160p.mkv"
+    p3 = "Infernal.Affairs.Trilogy.2002-2003.2160p/Infernal.Affairs.III.2003.2160p/Infernal.Affairs.III.2003.2160p.mkv"
+    s1 = write_file(save, p1, 21)
+    s2 = write_file(save, p2, 25)
+    s3 = write_file(save, p3, 24)
+
+    fake = FakeQB()
+    add_completed(
+        fake,
+        "ia_pack",
+        "Infernal.Affairs.Trilogy.2002-2003.2160p.BluRay.x265.10bit.DTS-WiKi",
+        "",
+        Path("/downloads"),
+        [(p1, 21), (p2, 25), (p3, 24)],
+    )
+
+    class _TrilogyId:
+        def __init__(self):
+            self.seen: list[str] = []
+
+        def identify(self, name: str, _files):
+            self.seen.append(name)
+            if "III" in name:
+                return Identity("movie", "无间道Ⅲ：终极无间", 2003, False)
+            if "II" in name:
+                return Identity("movie", "无间道Ⅱ", 2003, False)
+            if "2002" in name:
+                return Identity("movie", "无间道", 2002, False)
+            raise TmdbError(f"TMDB 没有可靠结果：{name}")
+
+    ident = _TrilogyId()
+    results, ready = _service(tmp_path, root, ident, save).run(fake)
+
+    assert "ia_pack" in ready
+    assert "hardlinked" in fake.torrent("ia_pack")["tags"]
+    assert "hardlink-error" not in fake.torrent("ia_pack")["tags"]
+    assert len(ident.seen) == 3
+    assert all("Trilogy" not in item for item in ident.seen)
+    assert (root / "无间道 (2002)" / "无间道 (2002).mkv").stat().st_ino == s1.stat().st_ino
+    assert (root / "无间道Ⅱ (2003)" / "无间道Ⅱ (2003).mkv").stat().st_ino == s2.stat().st_ino
+    assert (root / "无间道Ⅲ：终极无间 (2003)" / "无间道Ⅲ：终极无间 (2003).mkv").stat().st_ino == s3.stat().st_ino
+    assert sum(1 for item in results if item.level == "ok") == 3

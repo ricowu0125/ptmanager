@@ -247,9 +247,6 @@ class ReseedService:
                             continue
                         local = group[0]
                         searched += 1
-                        with state_lock:
-                            if site.name not in searched_sites:
-                                searched_sites.append(site.name)
                         hits = []
                         failed_site = False
                         for query_text in _queries(local.name):
@@ -266,6 +263,9 @@ class ReseedService:
                                 break
                         if failed_site:
                             break
+                        with state_lock:
+                            if site.name not in searched_sites:
+                                searched_sites.append(site.name)
                         _SITE_COOLDOWN_UNTIL.pop(site.id, None)
                         candidates = _filter_hits_by_size(hits, local, locals_)[: self.config.reseed.max_hits_per_site]
                         log.info(

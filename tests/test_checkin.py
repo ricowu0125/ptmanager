@@ -383,3 +383,48 @@ def test_curl_cffi_helpers_and_error_wrapping(tmp_path):
 
     results = CheckinService(config, db, client_factory=lambda _site: _BoomClient()).run()
     assert any("超时站：签到失败" in item.message and "connect timed out" in item.message for item in results)
+
+
+def test_search_reports_cloudflare_403_and_auto_proxy_avoids_locking_403_route():
+    from ptmanager.sites.nexusphp import _SITE_PREFERRED_PROXY, _AutoProxyClient
+
+    site = SiteConfig(id="hdh", name="HDHome", url="https://hdhome.org", cookie="uid=1")
+    adapter = NexusPHPAdapter(site, HttpConfig())
+
+    cf_client = _FakeClient(lambda _req: _FakeResponse(403, text="<html><title>Just a moment...</title></html>"))
+    try:
+        adapter.search(cf_client, "无间道")
+        raise AssertionError("HTTP 403 Cloudflare 拦截应当抛出 SiteError，不能静默返回空列表")
+    except SiteError as exc:
+        assert "403" in str(exc)
+        assert "Cloudflare" in str(exc)
+
+    # _AutoProxyClient：代理链路返回 403 时应切换回直连，并且不能把 403 链路固化为首选
+    _SITE_PREFERRED_PROXY.pop("cf_route_test", None)
+    tried: list[str | None] = []
+
+    class _RouteClient:
+        def __init__(self, proxy: str | None, status: int):
+            self.proxy = proxy
+            self.status = status
+
+        def request(self, _method, url, **_kw):
+            tried.append(self.proxy)
+            return _FakeResponse(self.status, text="ok" if self.status == 200 else "Just a moment...", url=url)
+
+        def close(self):
+            pass
+
+    auto = _AutoProxyClient(
+        site_id="cf_route_test",
+        routes=["http://192.168.1.4:1082", None],
+        timeout=10,
+        headers={},
+    )
+    auto._clients["http://192.168.1.4:1082"] = _RouteClient("http://192.168.1.4:1082", 403)
+    auto._clients[None] = _RouteClient(None, 200)
+    resp = auto.get("https://hdhome.org/attendance.php")
+    assert resp.status_code == 200
+    assert tried == ["http://192.168.1.4:1082", None]
+    assert _SITE_PREFERRED_PROXY["cf_route_test"] is None
+    _SITE_PREFERRED_PROXY.pop("cf_route_test", None)

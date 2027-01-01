@@ -63,6 +63,33 @@ _CN_SEASON_WORDS = re.compile(r"第\s*[一二三四五六七八九十百零\d]+\
 _CN_EPISODE = re.compile(r"第\s*(\d{1,3})\s*[集话]")
 _EN_SEASON = re.compile(r"(?i)Season\s*(\d{1,2})")
 _YEAR = re.compile(r"(?:19|20)\d{2}")
+_YEAR_RANGE = re.compile(r"(?:19|20)\d{2}\s*[-~～]\s*(?:19|20)\d{2}")
+_COLLECTION_HINT = re.compile(
+    r"(?i)(?:\b(?:trilogy|quadrilogy|pentalogy|hexalogy|anthology|collection|box[\s._-]?set|saga|pack)\b|"
+    r"合集|三部曲|四部曲|五部曲|全集|系列|典藏)"
+)
+_EXTRA_DIR_NAMES = frozenset(
+    {
+        "extra",
+        "extras",
+        "featurette",
+        "featurettes",
+        "bonus",
+        "special",
+        "specials",
+        "deleted scenes",
+        "trailer",
+        "trailers",
+        "sample",
+        "samples",
+        "sp",
+        "花絮",
+        "特典",
+        "预告",
+    }
+)
+_EXTRA_FILE_HINT = re.compile(r"(?i)(?:\b(?:sample|trailer|teaser|featurette|bonus|deleted|interview|behind[\s._-]?the[\s._-]?scenes)\b|花絮|特典|预告)")
+_SPLIT_PART_TAIL = re.compile(r"(?i)\s*(?:cd|disc|disk)\s*\d+$")
 _INVALID = re.compile(r'[<>:"/\\|?*\x00]')
 _BDMV_DIRS = {"bdmv", "certificate"}
 _DVD_DIRS = {"video_ts", "audio_ts"}
@@ -191,6 +218,107 @@ def is_disc_folder(rels: list[str]) -> bool:
 
 def is_in_disc_folder(path: Path | str) -> bool:
     return any(part.lower() in DISC_FOLDER_DIRS for part in Path(path).parts)
+
+
+def looks_like_movie_collection(name: str) -> bool:
+    return bool(_COLLECTION_HINT.search(name) or _YEAR_RANGE.search(name))
+
+
+def split_movie_pack(
+    release_name: str,
+    files: list[tuple[Path, str, int]],
+) -> list[tuple[str, list[tuple[Path, str, int]]]] | None:
+    """将多部电影合集/三部曲任务按单部影片拆分；普通单电影、剧集或单原盘返回 None。"""
+    rels = [rel for _, rel, _ in files]
+    if looks_like_tv(rels, release_name):
+        return None
+    video_files = [item for item in files if Path(item[1]).suffix.lower() in VIDEO_SUFFIXES]
+    if len(video_files) < 2:
+        return None
+
+    collection_hint = looks_like_movie_collection(release_name)
+
+    # 策略 A：子目录分片（如 Trilogy/Movie.I.2002/xxx.mkv, Trilogy/Movie.II.2003/xxx.mkv 或多 BDMV 子目录）
+    parts_list = [Path(rel).parts for _, rel, _ in files]
+    top_names = {parts[0] for parts in parts_list if parts}
+    strip_root = len(top_names) == 1 and all(len(parts) >= 2 for parts in parts_list)
+    by_subdir: dict[str, list[tuple[Path, str, int]]] = {}
+    loose_files: list[tuple[Path, str, int]] = []
+    for item, parts in zip(files, parts_list):
+        rem = parts[1:] if strip_root else parts
+        if len(rem) >= 2:
+            by_subdir.setdefault(rem[0], []).append(item)
+        else:
+            loose_files.append(item)
+
+    sub_groups: list[tuple[str, list[tuple[Path, str, int]], tuple[str, int | None]]] = []
+    for subdir, group in by_subdir.items():
+        lowered = subdir.strip().lower()
+        if lowered in DISC_FOLDER_DIRS or lowered in _EXTRA_DIR_NAMES:
+            continue
+        group_videos = [item for item in group if Path(item[1]).suffix.lower() in VIDEO_SUFFIXES]
+        if not group_videos:
+            continue
+        rep_name = subdir
+        t, y = parse_release(rep_name)
+        if y is None:
+            largest_video = max(group_videos, key=lambda item: item[2] or _size_hint(item[0]))
+            vt, vy = parse_release(Path(largest_video[1]).name)
+            if vy is not None:
+                rep_name, t, y = Path(largest_video[1]).name, vt, vy
+        key = (_movie_key(t), y)
+        sub_groups.append((rep_name, group, key))
+
+    if len(sub_groups) >= 2 and not any(Path(item[1]).suffix.lower() in VIDEO_SUFFIXES for item in loose_files):
+        distinct_keys = {key for _, _, key in sub_groups if key[0]}
+        with_years = sum(1 for _, _, (_, y) in sub_groups if y is not None)
+        if len(distinct_keys) >= 2 and len(distinct_keys) == len(sub_groups) and (with_years >= 2 or collection_hint):
+            return [(rep_name, group) for rep_name, group, _ in sub_groups]
+
+    # 策略 B：扁平合集目录（同一目录下直接放多部不同电影文件，如 Movie.I.2002.mkv / Movie.II.2003.mkv）
+    if is_disc_folder(rels):
+        return None
+    max_size = max((item[2] or _size_hint(item[0])) for item in video_files)
+    feature_videos: list[tuple[tuple[Path, str, int], tuple[str, int | None]]] = []
+    for item in video_files:
+        fname = Path(item[1]).name
+        if _EXTRA_FILE_HINT.search(fname):
+            continue
+        sz = item[2] or _size_hint(item[0])
+        if max_size > 0 and sz > 0 and sz < max_size * 0.15:
+            continue
+        t, y = parse_release(fname)
+        feature_videos.append((item, (_movie_key(t), y)))
+
+    if len(feature_videos) < 2:
+        return None
+    distinct_flat = {key for _, key in feature_videos if key[0]}
+    all_have_year = all(y is not None for _, (_, y) in feature_videos)
+    if len(distinct_flat) != len(feature_videos) or not (all_have_year or collection_hint):
+        return None
+
+    subtitles = [item for item in files if Path(item[1]).suffix.lower() in SUBTITLE_SUFFIXES]
+    assigned_subs: set[int] = set()
+    flat_groups: list[tuple[str, list[tuple[Path, str, int]]]] = []
+    for item, _key in feature_videos:
+        v_path = Path(item[1])
+        v_parent = v_path.parent
+        v_stem = v_path.stem.lower()
+        group = [item]
+        for s_idx, sub in enumerate(subtitles):
+            if s_idx in assigned_subs:
+                continue
+            s_path = Path(sub[1])
+            if s_path.parent == v_parent and s_path.stem.lower().startswith(v_stem):
+                group.append(sub)
+                assigned_subs.add(s_idx)
+        flat_groups.append((v_path.name, group))
+    return flat_groups
+
+
+def _movie_key(title: str) -> str:
+    cleaned = _SPLIT_PART_TAIL.sub("", title.strip()).strip()
+    return re.sub(r"\s+", " ", cleaned).lower()
 
 
 def plan_layout(
