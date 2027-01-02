@@ -3,8 +3,9 @@ from __future__ import annotations
 from html import escape
 import os
 
-from ptmanager.config import AppConfig
+from ptmanager.config import AppConfig, summarize_user_agent
 from ptmanager.models import StepResult
+from ptmanager.sites.nexusphp import cookie_source_hash
 from ptmanager.store import format_update_interval
 from ptmanager.telegram import BotReply
 from ptmanager.textutil import human_bytes
@@ -135,6 +136,7 @@ def render_help_card() -> BotReply:
             "<blockquote>"
             "• <code>/status</code>：仪表盘状态总览\n"
             "• <code>/checkin</code> [站点id]：立即执行站点签到\n"
+            "• <code>/ua</code> 浏览器UA：设置所有站点共用的 User-Agent\n"
             "• <code>/config</code> · <code>/sites</code> · <code>/logs 50</code> · <code>/update</code>"
             "</blockquote>",
             "💬 <i>最省事的用法：直接发一句话（如「搜一下哈利波特」「下载第 1 个」「搜一下沙丘2直接下到 qb」），或整段粘贴站点/Cookie/路径配置（也支持 .txt/.yaml 文件），DeepSeek 会自动识别处理。</i>",
@@ -292,10 +294,16 @@ def render_config_card(config: AppConfig) -> BotReply:
         sub_sources.append("OpenSubtitles")
     sub_state = f"🟢 {' / '.join(sub_sources)}" if sub.enabled else "⚪ 关闭"
 
+    ua_state = (
+        f"🟢 <code>{_e(summarize_user_agent(config.http.user_agent))}</code>"
+        if config.http.user_agent
+        else "⚪ 默认指纹（可用 /ua 设置）"
+    )
     ai_block = [
         f"• 模型：<code>{_e(config.llm.model)}</code>（{llm_state}）",
         f"• TMDB Key：{tmdb_state}  ·  目录语言：<code>{lang}</code>",
         f"• 中文字幕：{sub_state}（{'跳过内封' if sub.skip_if_embedded else '全部外挂'}）",
+        f"• 通用 UA：{ua_state}",
         f"• 允许用户：<code>{_e(users)}</code>",
     ]
     if config.http.proxy:
@@ -311,6 +319,7 @@ def render_config_card(config: AppConfig) -> BotReply:
     )
     sched_block = [
         f"• 签到 Cron：<code>{_e(config.scheduler.checkin_cron)}</code>（{_e(config.scheduler.timezone)}）",
+        f"• 辅种频率：每 <code>{config.scheduler.reseed_hours}h</code> · 间隔 <code>{config.reseed.pause_seconds:g}s</code> · 每轮 <code>{config.reseed.max_locals_per_run}</code> 部 · <code>{config.reseed.search_cooldown_days}</code> 天冷却",
         f"• 热更新：{upd_line}",
     ]
 
@@ -327,8 +336,23 @@ def render_config_card(config: AppConfig) -> BotReply:
     return BotReply(text="\n\n".join(sections), html=True, buttons=buttons)
 
 
-def render_sites_card(config: AppConfig) -> BotReply:
-    text = "🌐 <b>PT 站点与 Cookie 状态</b>\n\n<blockquote>" + "\n".join(_site_summary_lines(config)) + "</blockquote>"
+def render_sites_card(
+    config: AppConfig,
+    *,
+    persisted_cookies: dict[str, dict] | None = None,
+) -> BotReply:
+    ua_line = (
+        f"🌐 通用 UA：<code>{_e(summarize_user_agent(config.http.user_agent))}</code>"
+        if config.http.user_agent
+        else "🌐 通用 UA：<i>默认指纹（发 /ua 浏览器UA 可统一配置）</i>"
+    )
+    text = (
+        "🌐 <b>PT 站点与 Cookie 状态</b>\n"
+        f"{ua_line}\n\n"
+        "<blockquote>"
+        + "\n".join(_site_summary_lines(config, persisted_cookies=persisted_cookies))
+        + "</blockquote>"
+    )
     buttons = (
         (("✅ 立即全部签到", "act:checkin"), ("⚙️ 完整配置", "act:config")),
     )
@@ -498,12 +522,25 @@ def _format_search_card(idx: int, row: dict) -> str:
     return f"{head}\n<blockquote>" + "\n".join(lines) + "</blockquote>"
 
 
-def _site_summary_lines(config: AppConfig) -> list[str]:
+def _site_summary_lines(
+    config: AppConfig,
+    *,
+    persisted_cookies: dict[str, dict] | None = None,
+) -> list[str]:
     if not config.sites:
         return ["⚪ 还没有配置站点，直接发站点网址和 Cookie 给我即可"]
     lines: list[str] = []
     for site in config.sites:
-        ck = "🟢 Cookie" if site.cookie else "🔴 无Cookie"
+        if site.cookie:
+            ck = "🟢 Cookie"
+            row = (persisted_cookies or {}).get(site.id)
+            if row and str(row.get("source_hash") or "") == cookie_source_hash(site.cookie):
+                when = str(row.get("updated_at") or "")
+                stamp = when[5:16] if len(when) >= 16 else when
+                if stamp:
+                    ck = f"🟢 Cookie（自动更新 {stamp}）"
+        else:
+            ck = "🔴 无Cookie"
         ci = "签到开" if site.checkin.enabled else "签到关"
         lines.append(
             f"• <b>{_e(site.name)}</b> (<code>{_e(site.id)}</code>) — {ck} · {ci} · 自动辅种\n"

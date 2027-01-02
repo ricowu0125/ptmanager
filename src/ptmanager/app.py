@@ -148,7 +148,10 @@ def build_scheduler(app: FastAPI) -> BackgroundScheduler:
             lambda: _quiet(
                 app,
                 "reseed",
-                lambda: _with_qb(app, lambda qb: ReseedService(config, app.state.db).run(qb)),
+                lambda: _with_qb(
+                    app,
+                    lambda qb: ReseedService(config, app.state.db).run(qb, respect_cooldown=True),
+                ),
             ),
             "interval",
             hours=config.scheduler.reseed_hours,

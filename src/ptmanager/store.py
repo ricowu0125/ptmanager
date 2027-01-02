@@ -8,7 +8,15 @@ from pathlib import Path
 
 import yaml
 
-from ptmanager.config import AppConfig, clean_cookie, load_config
+from ptmanager.config import (
+    AppConfig,
+    clean_cookie,
+    clean_user_agent,
+    load_config,
+    merge_cookie_update,
+    summarize_user_agent,
+)
+from ptmanager.reseed import clear_site_cooldown
 
 
 _SETTERS = {
@@ -19,7 +27,14 @@ _SETTERS = {
     "tmdb_key": ("tmdb", "api_key"),
     "assrt_token": ("subtitles", "assrt_token"),
     "opensubtitles_key": ("subtitles", "opensubtitles_api_key"),
+    "user_agent": ("http", "user_agent"),
+    "reseed_hours": ("scheduler", "reseed_hours"),
+    "reseed_pause": ("reseed", "pause_seconds"),
+    "reseed_max_locals": ("reseed", "max_locals_per_run"),
+    "reseed_cooldown_days": ("reseed", "search_cooldown_days"),
 }
+_INT_SETTERS = {"reseed_hours", "reseed_max_locals", "reseed_cooldown_days"}
+_FLOAT_SETTERS = {"reseed_pause"}
 
 
 class ConfigStore:
@@ -69,13 +84,33 @@ class ConfigStore:
             names = "、".join(_SETTERS)
             raise ValueError(f"可设置的项：{names}")
         section, field = _SETTERS[key]
+        parsed_value: object = value
+        if key == "user_agent":
+            cleaned = clean_user_agent(value)
+            if cleaned.lower() in {"clear", "reset", "default", "清空", "默认"}:
+                cleaned = ""
+            if cleaned and not cleaned.isascii():
+                raise ValueError("User-Agent 不能包含中文或非 ASCII 字符")
+            parsed_value = cleaned
+        elif key in _INT_SETTERS:
+            try:
+                parsed_value = int(value.strip())
+            except ValueError as exc:
+                raise ValueError(f"{key} 必须是整数") from exc
+        elif key in _FLOAT_SETTERS:
+            try:
+                parsed_value = float(value.strip())
+            except ValueError as exc:
+                raise ValueError(f"{key} 必须是数字") from exc
         raw = self._raw()
         block = raw.get(section)
         if not isinstance(block, dict):
             block = {}
             raw[section] = block
-        block[field] = value
+        block[field] = parsed_value
         self._commit(raw)
+        if key == "user_agent":
+            clear_site_cooldown(None)
 
     def upsert_site(self, site_id: str, url: str, name: str = "") -> None:
         raw = self._raw()
@@ -105,9 +140,13 @@ class ConfigStore:
         found = _find_site(sites, site_id)
         if found is None:
             raise ValueError(f"没有这个站点：{site_id}。先用 /site add 添加")
-        found["cookie"] = clean_cookie(cookie)
+        cleaned = clean_cookie(cookie)
+        if cleaned and not cleaned.isascii():
+            raise ValueError("站点 Cookie 包含中文或非 ASCII 字符，请重新复制浏览器请求头中的 Cookie")
+        found["cookie"] = merge_cookie_update(str(found.get("cookie") or ""), cleaned)
         raw["sites"] = sites
         self._commit(raw)
+        clear_site_cooldown(site_id)
 
     def set_site_enabled(self, site_id: str, feature: str, enabled: bool) -> None:
         if feature == "search":
@@ -182,6 +221,8 @@ def describe_config(config: AppConfig) -> str:
         f"TMDB Key：{'已填写' if config.tmdb.api_key else '未填写'}",
         _describe_llm(config),
         f"签到时间：{config.scheduler.checkin_cron}（{config.scheduler.timezone}）",
+        f"辅种频率：每 {config.scheduler.reseed_hours} 小时，间隔 {config.reseed.pause_seconds:g}s，每轮最多 {config.reseed.max_locals_per_run} 部，{config.reseed.search_cooldown_days} 天内不重搜",
+        f"通用 User-Agent：{summarize_user_agent(config.http.user_agent) if config.http.user_agent else '未设置（跟随浏览器指纹）'}",
         f"允许的用户：{users}",
         _describe_update(config),
     ]

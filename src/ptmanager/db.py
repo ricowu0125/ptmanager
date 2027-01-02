@@ -82,6 +82,12 @@ class Database:
                 discount TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS site_cookies (
+                site_id TEXT PRIMARY KEY,
+                cookie TEXT NOT NULL,
+                source_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -238,11 +244,52 @@ class Database:
         )
         return bool(rows)
 
+    def searched_within(self, site_id: str, source_hash: str, since_day: str) -> bool:
+        rows = self._read(
+            "SELECT 1 AS ok FROM search_log WHERE site_id=? AND source_hash=? AND day>=? LIMIT 1",
+            (site_id, source_hash, since_day),
+        )
+        return bool(rows)
+
     def mark_searched(self, site_id: str, source_hash: str, day: str) -> None:
         self._tx(
             lambda: self.conn.execute(
                 "INSERT OR IGNORE INTO search_log(site_id, source_hash, day) VALUES (?, ?, ?)",
                 (site_id, source_hash, day),
+            )
+        )
+
+    def get_site_cookie(self, site_id: str) -> dict | None:
+        rows = self._read(
+            "SELECT site_id, cookie, source_hash, updated_at FROM site_cookies WHERE site_id=?",
+            (site_id,),
+        )
+        return rows[0] if rows else None
+
+    def list_site_cookies(self) -> dict[str, dict]:
+        rows = self._read("SELECT site_id, cookie, source_hash, updated_at FROM site_cookies")
+        return {str(row["site_id"]): row for row in rows}
+
+    def save_site_cookie(self, site_id: str, cookie: str, source_hash: str, now: str) -> None:
+        self._tx(
+            lambda: self.conn.execute(
+                """
+                INSERT INTO site_cookies(site_id, cookie, source_hash, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(site_id) DO UPDATE SET
+                    cookie=excluded.cookie,
+                    source_hash=excluded.source_hash,
+                    updated_at=excluded.updated_at
+                """,
+                (site_id, cookie, source_hash, now),
+            )
+        )
+
+    def delete_site_cookie(self, site_id: str) -> None:
+        self._tx(
+            lambda: self.conn.execute(
+                "DELETE FROM site_cookies WHERE site_id=?",
+                (site_id,),
             )
         )
 

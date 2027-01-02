@@ -436,3 +436,85 @@ def test_reseed_size_prefilter_and_auto_proxy_failover(tmp_path):
     assert resp2.status_code == 200
     assert tried == ["http://192.168.1.4:1082"]
     _SITE_PREFERRED_PROXY.pop("pthome_test", None)
+
+
+def test_reseed_throttling_single_clean_query_cooldown_days_and_challenge_backoff(tmp_path):
+    from contextlib import contextmanager
+    from ptmanager.config import SiteConfig
+    from ptmanager.reseed import (
+        _SITE_CHALLENGE_COOLDOWN_SECONDS,
+        _SITE_COOLDOWN_UNTIL,
+        _queries,
+        clear_site_cooldown,
+    )
+    from ptmanager.sites.nexusphp import SiteError
+    from ptmanager.timeutil import days_ago_text
+
+    # 1) 清洗后的片名+年份只发起 1 次简洁检索，不再发 2 次
+    assert _queries("Our.Planet.2019.S01.2160p.NF.WEBRip.DDP5.1.x264-NTb") == ["Our Planet 2019"]
+
+    save = tmp_path / "down"
+    write_file(save, "MovieA.2024/MovieA.2024.mkv", 200)
+    write_file(save, "MovieB.2023/MovieB.2023.mkv", 180)
+    h_a = parse_torrent(make_torrent("MovieA.2024", [(("MovieA.2024.mkv",), 200)], source=b"a")).infohash
+    h_b = parse_torrent(make_torrent("MovieB.2023", [(("MovieB.2023.mkv",), 180)], source=b"b")).infohash
+
+    site = SiteConfig(id="aud_throttle", name="观众", url="https://audiences.me", cookie="uid=1")
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        reseed=ReSeedConfig(
+            pause_seconds=0,
+            min_total_bytes=1,
+            min_largest_file_bytes=1,
+            search_cooldown_days=7,
+            max_locals_per_run=5,
+        ),
+        sites=[site],
+    )
+    db = Database(tmp_path / "data" / "pt.db")
+    # MovieA 在 3 天前搜过（处于 7 天冷却内，应跳过）；MovieB 在 10 天前搜过（已过冷却，应搜）
+    db.mark_searched("aud_throttle", h_a, days_ago_text("Asia/Shanghai", 3))
+    db.mark_searched("aud_throttle", h_b, days_ago_text("Asia/Shanghai", 10))
+
+    fake = FakeQB()
+    add_completed(fake, h_a, "MovieA.2024.2160p-GRP", "", save, [("MovieA.2024/MovieA.2024.mkv", 200)])
+    add_completed(fake, h_b, "MovieB.2023.1080p-GRP", "", save, [("MovieB.2023/MovieB.2023.mkv", 180)])
+
+    queried: list[str] = []
+    fail_with_captcha = [False]
+
+    class _Adapter:
+        @contextmanager
+        def open_client(self):
+            yield object()
+
+        def search(self, _c, query: str):
+            queried.append(query)
+            if fail_with_captcha[0]:
+                raise SiteError("站点搜索触发人机验证，无法自动检索")
+            return []
+
+        def download(self, _c, _hit) -> bytes:
+            return b""
+
+    clear_site_cooldown("aud_throttle")
+    ReseedService(config, db, adapter_factory=lambda _s: _Adapter()).run(fake, dry_run=True, respect_cooldown=True)
+    assert queried == ["MovieB 2023"]
+
+    # 2) 触发人机验证后进入长冷却（6 小时），respect_cooldown=True 时跳过；clear_site_cooldown 后立刻恢复
+    queried.clear()
+    fail_with_captcha[0] = True
+    ReseedService(config, db, adapter_factory=lambda _s: _Adapter()).run(fake, dry_run=True, respect_cooldown=True)
+    assert queried == ["MovieB 2023"]
+    assert "aud_throttle" in _SITE_COOLDOWN_UNTIL
+    assert _SITE_CHALLENGE_COOLDOWN_SECONDS >= 6 * 3600
+
+    queried.clear()
+    fail_with_captcha[0] = False
+    ReseedService(config, db, adapter_factory=lambda _s: _Adapter()).run(fake, dry_run=True, respect_cooldown=True)
+    assert queried == []  # 冷却期内不再继续打扰站点
+
+    clear_site_cooldown("aud_throttle")
+    ReseedService(config, db, adapter_factory=lambda _s: _Adapter()).run(fake, dry_run=True, respect_cooldown=True)
+    assert queried == ["MovieB 2023"]
+    clear_site_cooldown("aud_throttle")

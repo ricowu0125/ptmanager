@@ -45,8 +45,8 @@ data_dir: "./data"
 http:
   timeout_seconds: 20
   proxy: ""
-  impersonate: "chrome"    # curl_cffi 浏览器 TLS/HTTP2 指纹伪装目标（留空可关闭）
-  user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 ptmanager/0.1"
+  impersonate: "chrome"    # curl_cffi 浏览器 TLS/HTTP2 指纹伪装目标（会按通用 UA 自动匹配，留空可关闭）
+  user_agent: ""           # 所有站点共用的浏览器 User-Agent（直接粘贴浏览器请求头里的 User-Agent，留空则跟随浏览器指纹）
 
 update:
   enabled: true
@@ -63,7 +63,7 @@ scheduler:
   checkin_cron: "10 8 * * *"   # 分 时 日 月 周
   poll_seconds: 60             # 多久向 qB 看一次刚下完的任务
   hardlink_minutes: 10
-  reseed_hours: 6
+  reseed_hours: 24             # 定时跨站辅种频率（默认每天 1 次，降低触发站点人机验证风险）
 
 checkin:
   pause_seconds: 2
@@ -87,10 +87,11 @@ reseed:
   enabled: true
   watch_dir: ""             # 可选。把 .torrent 放进来，和本地已完成任务对上就辅种。
   mirror_root: ""           # 目录结构不一致时，在这里建硬链接树。必须和下载是同一块磁盘，并且目录要先存在。
-  pause_seconds: 2
-  max_hits_per_site: 5
-  max_locals_per_run: 20    # 每个站点每天最多新搜索多少个本地任务
+  pause_seconds: 8          # 辅种每次站点请求间隔（秒，自动叠加小幅随机抖动，防触发人机验证）
+  max_hits_per_site: 3      # 单部片单站最多下载校验的候选种子数
+  max_locals_per_run: 5     # 每轮每站最多新搜索多少个本地任务（细水长流防风控）
   max_new_per_run: 10
+  search_cooldown_days: 7   # 同一部片在同站搜过后，多少天内不再重复搜索
   min_total_bytes: 20971520
   min_largest_file_bytes: 1048576
   mismatch_grace_seconds: 60

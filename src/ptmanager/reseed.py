@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -28,15 +29,31 @@ from ptmanager.paths import in_download_dir, map_save_path, safe_parts, split_re
 from ptmanager.qbittorrent import QbError
 from ptmanager.sites.nexusphp import NexusPHPAdapter, SiteError, is_placeholder
 from ptmanager.textutil import human_bytes
-from ptmanager.timeutil import age_seconds, now_text, today_text
+from ptmanager.timeutil import age_seconds, days_ago_text, now_text, today_text
 from ptmanager.torrent import parse_torrent
 
 log = logging.getLogger("ptmanager.reseed")
 _ACTIVE = {"uploading", "stalledUP", "queuedUP", "forcedUP"}
 _KEEP = {"mismatch", "seeding", "checking", "added"}
-# 站点出现网络超时等故障时短暂冷却，避免 60 秒轮询的硬链接任务被反复拖慢
+# 站点出现网络超时或触发人机验证/Cloudflare 盾时自动冷却，防止后台辅种反复戳风控
 _SITE_COOLDOWN_UNTIL: dict[str, float] = {}
-_SITE_COOLDOWN_SECONDS = 15 * 60
+_SITE_COOLDOWN_SECONDS = 30 * 60
+_SITE_CHALLENGE_COOLDOWN_SECONDS = 6 * 3600
+
+
+def clear_site_cooldown(site_id: str | None = None) -> None:
+    """用户更新 Cookie / 通用 UA 或手动重载后立即解除对应站点（或全部站点）的辅种冷却。"""
+    if site_id is None:
+        _SITE_COOLDOWN_UNTIL.clear()
+    else:
+        _SITE_COOLDOWN_UNTIL.pop(site_id, None)
+
+
+def _cooldown_seconds_for(exc: SiteError) -> float:
+    text = str(exc).lower()
+    if any(token in text for token in ("人机验证", "cloudflare", "403", "未登录", "cookie", "captcha")):
+        return float(_SITE_CHALLENGE_COOLDOWN_SECONDS)
+    return float(_SITE_COOLDOWN_SECONDS)
 
 
 class ReseedService:
@@ -52,7 +69,14 @@ class ReseedService:
         self._mirror_note = False
         self._adapter_factory = adapter_factory
 
-    def run(self, qb, *, dry_run: bool = False, limit: int | None = None) -> list[StepResult]:
+    def run(
+        self,
+        qb,
+        *,
+        dry_run: bool = False,
+        limit: int | None = None,
+        respect_cooldown: bool = False,
+    ) -> list[StepResult]:
         results = self.promote(qb, dry_run=dry_run)
         if not self.config.reseed.enabled:
             results.append(StepResult("warn", "辅种已在配置里关闭"))
@@ -70,7 +94,15 @@ class ReseedService:
         stats = {"added": 0, "checked": 0, "small": 0, "existing": 0}
         self._from_watch(qb, locals_, stats, budget, dry_run, results)
         if stats["added"] < budget:
-            self._from_sites(qb, locals_, stats, budget, dry_run, results, respect_cooldown=False)
+            self._from_sites(
+                qb,
+                locals_,
+                stats,
+                budget,
+                dry_run,
+                results,
+                respect_cooldown=respect_cooldown,
+            )
         if not dry_run:
             results.extend(self.promote(qb, dry_run=False))
         verb = "将添加" if dry_run else "已添加"
@@ -212,6 +244,8 @@ class ReseedService:
         ordered = sorted(locals_, key=lambda item: item.total_bytes, reverse=True)
         groups = _group_locals_by_content(ordered)
         day = today_text(self.config.scheduler.timezone)
+        cooldown_days = max(1, int(self.config.reseed.search_cooldown_days))
+        since_day = days_ago_text(self.config.scheduler.timezone, cooldown_days - 1)
         searched_sites: list[str] = []
         now_mono = time.monotonic()
         state_lock = threading.Lock()
@@ -225,7 +259,7 @@ class ReseedService:
                     results.append(StepResult("warn", f"{site.name} 未配置 Cookie，跳过辅种搜索"))
                 return
             if respect_cooldown and _SITE_COOLDOWN_UNTIL.get(site.id, 0.0) > now_mono:
-                log.debug("站点 %s 处于网络故障冷却期，本轮后台辅种暂跳过", site.id)
+                log.debug("站点 %s 处于风控/网络故障冷却期，本轮后台辅种暂跳过", site.id)
                 return
             site_domain = _root_domain(site.url)
             searched = 0
@@ -238,7 +272,7 @@ class ReseedService:
                                 break
                         if searched >= self.config.reseed.max_locals_per_run:
                             break
-                        if all(self.db.searched(site.id, item.infohash, day) for item in group):
+                        if all(self.db.searched_within(site.id, item.infohash, since_day) for item in group):
                             continue
                         if _group_already_on_site(group, site.id, site_domain):
                             if not dry_run:
@@ -255,7 +289,7 @@ class ReseedService:
                             except SiteError as exc:
                                 with state_lock:
                                     results.append(StepResult("error", f"{site.name} 搜索《{local.name}》失败：{exc}"))
-                                _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _SITE_COOLDOWN_SECONDS
+                                _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _cooldown_seconds_for(exc)
                                 failed_site = True
                                 break
                             self._pause()
@@ -284,13 +318,14 @@ class ReseedService:
                                     done = False
                                     break
                             try:
-                                data = self._download(adapter, client, site.id, hit)
+                                data, from_cache = self._download(adapter, client, site.id, hit)
                             except SiteError as exc:
                                 with state_lock:
                                     results.append(StepResult("warn", f"{site.name} #{hit.torrent_id}：{exc}"))
                                 self._pause()
                                 continue
-                            self._pause()
+                            if not from_cache:
+                                self._pause()
                             try:
                                 parsed = parse_torrent(data)
                             except ValueError as exc:
@@ -307,7 +342,7 @@ class ReseedService:
                             for item in group:
                                 self.db.mark_searched(site.id, item.infohash, day)
             except SiteError as exc:
-                _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _SITE_COOLDOWN_SECONDS
+                _SITE_COOLDOWN_UNTIL[site.id] = time.monotonic() + _cooldown_seconds_for(exc)
                 with state_lock:
                     results.append(StepResult("error", f"{site.name}：{exc}"))
 
@@ -322,7 +357,13 @@ class ReseedService:
     def _make_adapter(self, site: SiteConfig) -> NexusPHPAdapter:
         if self._adapter_factory is not None:
             return self._adapter_factory(site)
-        return NexusPHPAdapter(site, self.config.http, fallback_proxy=self.config.telegram.proxy)
+        return NexusPHPAdapter(
+            site,
+            self.config.http,
+            fallback_proxy=self.config.telegram.proxy,
+            db=self.db,
+            timezone=self.config.scheduler.timezone,
+        )
 
     def _consider(self, qb, locals_, parsed: ParsedTorrent, data: bytes, site_id: str, stats, dry_run: bool, results) -> bool:
         remote_hash = parsed.infohash.lower()
@@ -429,7 +470,7 @@ class ReseedService:
             True,
         )
 
-    def _download(self, adapter, client, site_id: str, hit) -> bytes:
+    def _download(self, adapter, client, site_id: str, hit) -> tuple[bytes, bool]:
         folder = Path(self.config.data_dir) / "torrent-cache"
         folder.mkdir(parents=True, exist_ok=True)
         safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", hit.torrent_id)
@@ -437,10 +478,10 @@ class ReseedService:
         if path.is_file():
             cached = path.read_bytes()
             if cached.startswith(b"d"):
-                return cached
+                return cached, True
         data = adapter.download(client, hit)
         path.write_bytes(data)
-        return data
+        return data, False
 
     def _adopt(self, qb) -> None:
         for torrent in qb.torrents():
@@ -477,8 +518,10 @@ class ReseedService:
         )
 
     def _pause(self) -> None:
-        if self.config.reseed.pause_seconds:
-            time.sleep(self.config.reseed.pause_seconds)
+        base = self.config.reseed.pause_seconds
+        if base > 0:
+            jitter = random.uniform(0.0, min(2.0, base * 0.25))
+            time.sleep(base + jitter)
 
 
 def load_locals(
@@ -602,14 +645,14 @@ def _query(name: str) -> str:
 
 
 def _queries(name: str) -> list[str]:
-    primary = _query(name)
-    out = [primary] if primary else []
+    """辅种优先用清洗后的「片名+年份」单次检索，避免先用长发布名查 0 命中再二次查把请求量翻倍。"""
     title, year = parse_release(name)
-    fallback = f"{title} {year}".strip() if year else title.strip()
-    fallback = re.sub(r"\s+", " ", fallback).strip()[:120]
-    if fallback and fallback.lower() not in {q.lower() for q in out}:
-        out.append(fallback)
-    return out
+    cleaned_title = re.sub(r"\s+", " ", title).strip()
+    if len(cleaned_title) >= 2:
+        short_query = f"{cleaned_title} {year}".strip() if year else cleaned_title
+        return [short_query[:120]]
+    primary = _query(name)
+    return [primary] if primary else []
 
 
 def _root_domain(url: str) -> str:

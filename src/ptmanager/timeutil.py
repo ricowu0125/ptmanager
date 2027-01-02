@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 
@@ -14,6 +14,11 @@ def now_text(tz_name: str) -> str:
 
 def today_text(tz_name: str) -> str:
     return datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+
+
+def days_ago_text(tz_name: str, days: int) -> str:
+    target = datetime.now(ZoneInfo(tz_name)) - timedelta(days=max(0, days))
+    return target.strftime("%Y-%m-%d")
 
 
 def age_seconds(value: str, tz_name: str) -> float:

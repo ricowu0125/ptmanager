@@ -428,3 +428,121 @@ def test_search_reports_cloudflare_403_and_auto_proxy_avoids_locking_403_route()
     assert tried == ["http://192.168.1.4:1082", None]
     assert _SITE_PREFERRED_PROXY["cf_route_test"] is None
     _SITE_PREFERRED_PROXY.pop("cf_route_test", None)
+
+
+def test_global_ua_applies_to_all_sites_aligns_client_hints_and_persists_updated_cookies(tmp_path):
+    from ptmanager.sites.nexusphp import _chromium_client_hints, _impersonate_for_ua, resolve_site_cookie
+
+    # 1) UA -> impersonate & Client Hints 自动对齐
+    chrome_mac = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    )
+    edge_win = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0"
+    )
+    safari_mac = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+    )
+    firefox_mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0"
+
+    assert _impersonate_for_ua("chrome", chrome_mac) == "chrome"
+    assert _impersonate_for_ua("chrome", edge_win) == "chrome"
+    assert _impersonate_for_ua("chrome", safari_mac) == "safari"
+    assert _impersonate_for_ua("chrome", firefox_mac) == "firefox"
+
+    hints_chrome = _chromium_client_hints(chrome_mac)
+    assert '"Google Chrome";v="134"' in hints_chrome["sec-ch-ua"]
+    assert hints_chrome["sec-ch-ua-platform"] == '"macOS"'
+    assert hints_chrome["sec-ch-ua-mobile"] == "?0"
+
+    hints_edge = _chromium_client_hints(edge_win)
+    assert '"Microsoft Edge";v="133"' in hints_edge["sec-ch-ua"]
+    assert hints_edge["sec-ch-ua-platform"] == '"Windows"'
+
+    # 2) 真实会话：通用 UA 覆盖所有站点 + 响应 Set-Cookie 持久化并在重建 Adapter 后自动带出
+    seen: list[dict[str, str]] = []
+    call_count = [0]
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            call_count[0] += 1
+            seen.append(
+                {
+                    "path": self.path,
+                    "ua": self.headers.get("User-Agent", ""),
+                    "sec_ch_ua": self.headers.get("sec-ch-ua", ""),
+                    "sec_ch_platform": self.headers.get("sec-ch-ua-platform", ""),
+                    "cookie": "; ".join(self.headers.get_all("Cookie") or []),
+                }
+            )
+            if self.path.startswith("/cf403"):
+                self.send_response(403)
+                self.send_header("Set-Cookie", "cf_clearance=bad_from_403; Path=/")
+                self.end_headers()
+                self.wfile.write(b"Just a moment...")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            if call_count[0] == 1:
+                self.send_header("Set-Cookie", "cf_clearance=fresh_v2; Path=/; HttpOnly")
+                self.send_header("Set-Cookie", "__cf_bm=bm_tok; Path=/")
+            self.end_headers()
+            self.wfile.write('<a href="download.php?id=99">dl</a><a href="details.php?id=99" title="OK">OK</a>'.encode("utf-8"))
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        http_cfg = HttpConfig(user_agent=chrome_mac)
+        db = Database(tmp_path / "cookies.db")
+        site = SiteConfig(id="hdhome", name="HDHome", url=base, cookie="c_secure_uid=10; cf_clearance=old_v1")
+
+        # 第一次请求：带出通用 UA + 对齐的 sec-ch-ua + 原始 Cookie，并自动持久化 Set-Cookie
+        adapter1 = NexusPHPAdapter(site, http_cfg, db=db)
+        with adapter1.open_client() as client:
+            hits = adapter1.search(client, "test")
+        assert len(hits) == 1
+        assert seen[0]["ua"] == chrome_mac
+        assert '"Google Chrome";v="134"' in seen[0]["sec_ch_ua"]
+        assert seen[0]["sec_ch_platform"] == '"macOS"'
+        assert "cf_clearance=old_v1" in seen[0]["cookie"]
+
+        saved = db.get_site_cookie("hdhome")
+        assert saved is not None
+        assert "cf_clearance=fresh_v2" in saved["cookie"]
+        assert "__cf_bm=bm_tok" in saved["cookie"]
+        assert "c_secure_uid=10" in saved["cookie"]
+
+        # 第二次请求（模拟进程重启新建 Adapter）：自动带出持久化后的 fresh_v2 和 __cf_bm
+        adapter2 = NexusPHPAdapter(site, http_cfg, db=db)
+        with adapter2.open_client() as client:
+            adapter2.search(client, "test2")
+        assert "cf_clearance=fresh_v2" in seen[1]["cookie"]
+        assert "__cf_bm=bm_tok" in seen[1]["cookie"]
+
+        # 403 拦截响应的 Set-Cookie 绝不能污染已持久化的有效 Cookie
+        site_403 = site.model_copy(update={"search": site.search.model_copy(update={"path": "/cf403"})})
+        adapter_403 = NexusPHPAdapter(site_403, http_cfg, db=db)
+        try:
+            with adapter_403.open_client() as client:
+                adapter_403.search(client, "blocked")
+            raise AssertionError("403 应当报错")
+        except SiteError:
+            pass
+        assert "fresh_v2" in db.get_site_cookie("hdhome")["cookie"]
+        assert "bad_from_403" not in db.get_site_cookie("hdhome")["cookie"]
+
+        # 用户手动更新站点 Cookie 后，旧持久化记录立即失效并启用新 Cookie
+        updated_site = site.model_copy(update={"cookie": "c_secure_uid=10; cf_clearance=manual_v3"})
+        assert resolve_site_cookie(updated_site, db) == "c_secure_uid=10; cf_clearance=manual_v3"
+        assert db.get_site_cookie("hdhome") is None
+    finally:
+        server.shutdown()
+        server.server_close()

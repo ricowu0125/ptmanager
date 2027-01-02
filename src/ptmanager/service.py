@@ -24,7 +24,7 @@ from ptmanager.logutil import setup_logging, tail_log
 from ptmanager.models import HARDLINK_TAG, RESEED_TAG, StepResult
 from ptmanager.paths import in_download_dir, split_tags
 from ptmanager.qbittorrent import QbError, open_qb
-from ptmanager.reseed import ReseedService
+from ptmanager.reseed import ReseedService, clear_site_cooldown
 from ptmanager.runner import BusyError, Runner
 from ptmanager.search import (
     SearchService,
@@ -186,13 +186,17 @@ def run_service(config_path: Path) -> None:
         current = store.get()
         return locked("checkin", lambda: CheckinService(current, db).run(site_id))
 
-    def reseed(dry_run: bool) -> list[StepResult]:
+    def reseed(dry_run: bool, *, respect_cooldown: bool = False) -> list[StepResult]:
         current = store.get()
 
         def work() -> list[StepResult]:
             try:
                 with open_qb(current) as qb:
-                    return ReseedService(current, db).run(qb, dry_run=dry_run)
+                    return ReseedService(current, db).run(
+                        qb,
+                        dry_run=dry_run,
+                        respect_cooldown=respect_cooldown,
+                    )
             except QbError as exc:
                 return [StepResult("error", str(exc))]
 
@@ -275,10 +279,11 @@ def run_service(config_path: Path) -> None:
         applied, error = store.force_reload()
         if error:
             return render_notice_card("配置重载失败", "❌", error)
+        clear_site_cooldown(None)
         if applied:
             apply_jobs()
             return render_notice_card("配置已重新加载", "✅", "已应用最新配置并刷新定时任务。")
-        return render_notice_card("配置无变化", "ℹ️", "配置文件自上次加载以来没有改动。")
+        return render_notice_card("配置无变化", "ℹ️", "配置文件自上次加载以来没有改动（已刷新站点冷却状态）。")
 
     def search_card(query: str, *, site_id: str | None = None, auto_download: bool = False) -> BotReply:
         current = store.get()
@@ -576,7 +581,7 @@ def run_service(config_path: Path) -> None:
         elif intent == "config_show":
             reply = render_config_card(store.get())
         elif intent == "sites_show":
-            reply = render_sites_card(store.get())
+            reply = render_sites_card(store.get(), persisted_cookies=db.list_site_cookies())
         elif intent == "update":
             reply = manual_update()
         elif intent == "logs":
@@ -660,7 +665,7 @@ def run_service(config_path: Path) -> None:
         if cb_data == "act:config":
             return render_config_card(store.get())
         if cb_data == "act:sites":
-            return render_sites_card(store.get())
+            return render_sites_card(store.get(), persisted_cookies=db.list_site_cookies())
         if cb_data == "act:reload":
             return manual_reload()
         if cb_data == "act:update":
@@ -687,7 +692,7 @@ def run_service(config_path: Path) -> None:
         subtitles=subtitles_command,
         help_reply=render_help_card,
         config_reply=lambda: render_config_card(store.get()),
-        sites_reply=lambda: render_sites_card(store.get()),
+        sites_reply=lambda: render_sites_card(store.get(), persisted_cookies=db.list_site_cookies()),
     )
 
     def apply_jobs() -> None:
@@ -756,7 +761,7 @@ def run_service(config_path: Path) -> None:
         )
         if _search_on(current):
             scheduler.add_job(
-                lambda: notifier.emit(reseed(False), title="定时跨站辅种", icon="🌱"),
+                lambda: notifier.emit(reseed(False, respect_cooldown=True), title="定时跨站辅种", icon="🌱"),
                 "interval",
                 hours=current.scheduler.reseed_hours,
                 id="reseed",
@@ -811,6 +816,7 @@ def run_service(config_path: Path) -> None:
             if error:
                 notifier.send(error)
             elif applied:
+                clear_site_cooldown(None)
                 notifier.send("配置已热更新")
                 if store.get().data_dir != previous.data_dir:
                     notifier.send("数据目录改了，需要重启进程后才会换数据库")

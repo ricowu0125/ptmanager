@@ -81,7 +81,13 @@ class CheckinService:
             return "skipped", "这是示例站点，没有发起请求", False
         if site.type != "nexusphp":
             return "failed", f"不支持的站点类型 {site.type}", False
-        adapter = NexusPHPAdapter(site, self.config.http, fallback_proxy=self.config.telegram.proxy)
+        adapter = NexusPHPAdapter(
+            site,
+            self.config.http,
+            fallback_proxy=self.config.telegram.proxy,
+            db=self.db,
+            timezone=self.config.scheduler.timezone,
+        )
         try:
             if self.client_factory is not None:
                 status, message = adapter.checkin(self.client_factory(site))

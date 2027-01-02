@@ -104,6 +104,23 @@ def test_cards_hide_secrets_and_include_interactive_buttons():
     assert "secret-cookie-val" not in sites_card.text
     assert "观众" in sites_card.text
 
+    from ptmanager.sites.nexusphp import cookie_source_hash
+
+    sites_card_persisted = render_sites_card(
+        config,
+        persisted_cookies={
+            "aud": {
+                "site_id": "aud",
+                "cookie": "uid=1; pass=secret-cookie-val; cf_clearance=fresh",
+                "source_hash": cookie_source_hash("uid=1; pass=secret-cookie-val"),
+                "updated_at": "2027-01-02 10:35:00",
+            }
+        },
+    )
+    assert "自动更新 01-02 10:35" in sites_card_persisted.text
+    assert "secret-cookie-val" not in sites_card_persisted.text
+    assert "fresh" not in sites_card_persisted.text
+
     help_card = render_help_card()
     assert "/search" in help_card.text and "/dl" in help_card.text
 

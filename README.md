@@ -75,6 +75,7 @@ DeepSeek 会自动把整段文本拆分成各站点 Cookie、qB 地址/账密、
 /reseed go         执行辅种
 /config            查看当前配置（密钥脱敏）
 /sites             查看站点和 Cookie 状态
+/ua 浏览器UA       查看或设置所有站点共用的浏览器 User-Agent
 /logs [行数]       查看最近运行和调试日志（可折叠，自动脱敏）
 /update            立即从 Git 拉取新版本并热部署（无需重启 Docker）
 /reload            重新读取配置文件

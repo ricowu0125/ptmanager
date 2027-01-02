@@ -284,7 +284,13 @@ class SearchService:
     def _make_adapter(self, site: SiteConfig) -> NexusPHPAdapter:
         if self._adapter_factory is not None:
             return self._adapter_factory(site)
-        return NexusPHPAdapter(site, self.config.http, fallback_proxy=self.config.telegram.proxy)
+        return NexusPHPAdapter(
+            site,
+            self.config.http,
+            fallback_proxy=self.config.telegram.proxy,
+            db=self.db,
+            timezone=self.config.scheduler.timezone,
+        )
 
 
 def parse_search_args(arg: str) -> tuple[str, str | None, bool]:

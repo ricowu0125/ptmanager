@@ -21,8 +21,39 @@ def test_example_config_loads():
     assert config.update.enabled is True
     assert config.update.repository == "https://github.com/ricowu0125/ptmanager.git"
     assert config.http.impersonate == "chrome"
+    assert config.http.user_agent == ""
+    assert config.scheduler.reseed_hours == 24
+    assert config.reseed.pause_seconds == 8
+    assert config.reseed.max_hits_per_site == 3
+    assert config.reseed.max_locals_per_run == 5
+    assert config.reseed.search_cooldown_days == 7
     assert config.qbittorrent.enforce_subfolder is True
     assert config.qbittorrent.tidy_orphans is True
+
+
+def test_legacy_ptmanager_ua_is_cleared_and_custom_ua_prefix_stripped(tmp_path, monkeypatch):
+    legacy = tmp_path / "legacy.yaml"
+    legacy.write_text(
+        "http:\n"
+        '  user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 ptmanager/0.1"\n',
+        encoding="utf-8",
+    )
+    assert load_config(legacy).http.user_agent == ""
+
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(
+        "http:\n"
+        '  user_agent: "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"\n',
+        encoding="utf-8",
+    )
+    assert load_config(custom).http.user_agent == (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"
+    )
+
+    monkeypatch.setenv("PT_USER_AGENT", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/135.0.0.0")
+    blank = tmp_path / "blank.yaml"
+    blank.write_text("{}\n", encoding="utf-8")
+    assert load_config(blank).http.user_agent == "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/135.0.0.0"
 
 
 def test_env_fallbacks_and_cookie_header_stripping(tmp_path, monkeypatch):

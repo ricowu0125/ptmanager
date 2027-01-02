@@ -388,3 +388,38 @@ def test_placeholder_echoes_from_llm_never_overwrite_existing_secrets_and_non_as
     assert "没有写入" in bad_reply
     assert "ASCII" in bad_reply
     assert store.get().sites[0].cookie == "stored-cookie-value"
+
+
+def test_global_ua_cf_cookie_merge_and_reseed_throttling_via_llm(tmp_path):
+    store = _store(tmp_path)
+    store.set_site_cookie("old", "c_secure_uid=7; c_secure_pass=abc; cf_clearance=old_cf")
+    ua = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    )
+    reply = configure(
+        store,
+        "设置通用 UA、更新 hdhome cf_clearance 并降低辅种频率",
+        client=_Fake(
+            {
+                "reply": "已更新通用 UA 和辅种降频配置",
+                "user_agent": f"User-Agent: {ua}",
+                "reseed_hours": 24,
+                "reseed_pause_seconds": 10,
+                "reseed_max_locals": 3,
+                "reseed_cooldown_days": 14,
+                "sites": [{"id": "old", "cookie": "cf_clearance=fresh_cf_999"}],
+            }
+        ),
+    )
+    cfg = store.get()
+    assert cfg.http.user_agent == ua
+    assert cfg.scheduler.reseed_hours == 24
+    assert cfg.reseed.pause_seconds == 10.0
+    assert cfg.reseed.max_locals_per_run == 3
+    assert cfg.reseed.search_cooldown_days == 14
+    # 仅传 cf_clearance 时保留原登录 Cookie，只更新 cf_clearance
+    assert cfg.sites[0].cookie == "c_secure_uid=7; c_secure_pass=abc; cf_clearance=fresh_cf_999"
+    assert "fresh_cf_999" not in reply
+    assert "Chrome/134" in reply
+    assert "辅种频率" in reply

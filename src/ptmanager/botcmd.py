@@ -25,10 +25,11 @@ HELP = """可用命令：
 /site cookie 站点id 从浏览器复制的整段Cookie
 /site checkin 站点id on或off
 /site remove 站点id
+/ua 浏览器User-Agent  查看或设置所有站点共用的浏览器 UA
 /update 从 Git 仓库拉取新版本并热部署（无需重启 Docker）
 /logs 查看最近调试日志，可加行数如 /logs 50
 /set 项 值  修改配置并立即生效
-可设置：qb_url、download_path、qb_prefix、hardlink_path、tmdb_key、assrt_token、opensubtitles_key
+可设置：qb_url、download_path、qb_prefix、hardlink_path、tmdb_key、assrt_token、opensubtitles_key、user_agent、reseed_hours、reseed_pause、reseed_max_locals、reseed_cooldown_days
 /reload 重新读取配置文件
 
 最省事的用法：直接发一句话（如「搜一下哈利波特」「下载第 1 个」「搜一下沙丘2直接下到 qb」），或发一整段站点/路径配置（也支持 .txt/.yaml 文件），DeepSeek 会自动识别并执行。"""
@@ -96,6 +97,8 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
         return actions.sites_reply() if actions.sites_reply else describe_sites(store.get())
     if command == "site":
         return _site_command(store, arg)
+    if command == "ua":
+        return _ua_command(store, arg)
     if command == "reload":
         return actions.reload()
     if command == "update":
@@ -136,7 +139,12 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
     if command == "set":
         key, _, value = arg.partition(" ")
         if not key or not value:
-            return "用法：/set 项 值\n项可以是 qb_url、download_path、qb_prefix、hardlink_path、tmdb_key、assrt_token、opensubtitles_key"
+            return (
+                "用法：/set 项 值\n"
+                "项可以是 qb_url、download_path、qb_prefix、hardlink_path、tmdb_key、"
+                "assrt_token、opensubtitles_key、user_agent、reseed_hours、reseed_pause、"
+                "reseed_max_locals、reseed_cooldown_days"
+            )
         try:
             store.set_value(key, value)
         except (OSError, ValueError) as exc:
@@ -186,6 +194,22 @@ def _site_command(store: ConfigStore, arg: str) -> str:
             message = message.replace(secret, "已填写")
         return f"没有写入：{message}"
     return _SITE_USAGE
+
+
+def _ua_command(store: ConfigStore, arg: str) -> str:
+    if not arg.strip():
+        current = store.get().http.user_agent
+        if current:
+            return f"当前通用 User-Agent（所有站点共用）：\n{current}\n\n更新用法：/ua 浏览器User-Agent（发 /ua clear 恢复默认指纹）"
+        return "当前未配置通用 User-Agent（默认跟随浏览器指纹）。\n设置用法：/ua 从浏览器复制的完整User-Agent"
+    try:
+        store.set_value("user_agent", arg)
+    except (OSError, ValueError) as exc:
+        return f"没有写入：{exc}"
+    updated = store.get().http.user_agent
+    if not updated:
+        return "已清空通用 User-Agent，恢复默认浏览器指纹"
+    return f"已更新通用 User-Agent（所有站点生效）：\n{updated}"
 
 
 def _enabled(value: str) -> bool:

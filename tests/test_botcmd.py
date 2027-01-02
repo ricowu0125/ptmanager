@@ -51,6 +51,23 @@ def test_commands_ignore_strangers_and_hide_tmdb_key(tmp_path):
     assert "无需单独开关" in execute("/site search mteam off", 5, store, _actions())
     assert store.get().sites[0].search.enabled is True
 
+    # 仅更新 cf_clearance 时保留原登录 Cookie
+    cf_reply = execute("/site cookie mteam cf_clearance=cf_only_token", 5, store, _actions())
+    assert "cf_only_token" not in cf_reply
+    assert store.get().sites[0].cookie == "uid=7; pass=secret-cookie; cf_clearance=cf_only_token"
+
+    # /ua 查看、设置与清空通用 User-Agent
+    assert "未配置" in execute("/ua", 5, store, _actions())
+    ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"
+    assert "所有站点生效" in execute(f"/ua User-Agent: {ua}", 5, store, _actions())
+    assert store.get().http.user_agent == ua
+    assert "已清空" in execute("/ua clear", 5, store, _actions())
+    assert store.get().http.user_agent == ""
+
+    # /set 调整辅种降频参数
+    assert "已更新 reseed_pause" in execute("/set reseed_pause 12", 5, store, _actions())
+    assert store.get().reseed.pause_seconds == 12.0
+
 
 def test_plain_text_is_parsed_as_config_and_unknown_commands_stay_commands(tmp_path):
     store = _store(tmp_path, [5])

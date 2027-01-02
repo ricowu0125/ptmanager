@@ -44,6 +44,7 @@ BOT_COMMANDS = [
     {"command": "reseed", "description": "预览辅种，/reseed go 执行"},
     {"command": "config", "description": "查看当前配置（密钥脱敏）"},
     {"command": "sites", "description": "查看站点和 Cookie 状态"},
+    {"command": "ua", "description": "查看或设置所有站点共用的浏览器 User-Agent"},
     {"command": "update", "description": "拉取 Git 新版本并热部署（无需重启 Docker）"},
     {"command": "logs", "description": "查看最近运行和调试日志（可加行数）"},
     {"command": "reload", "description": "重新读取配置文件"},

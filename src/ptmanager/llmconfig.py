@@ -13,7 +13,16 @@ import httpx
 import yaml
 from apscheduler.triggers.cron import CronTrigger
 
-from ptmanager.config import AppConfig, UpdateConfig, clean_cookie, normalize_site_url
+from ptmanager.config import (
+    AppConfig,
+    UpdateConfig,
+    clean_cookie,
+    clean_user_agent,
+    merge_cookie_update,
+    normalize_site_url,
+    summarize_user_agent,
+)
+from ptmanager.reseed import clear_site_cooldown
 from ptmanager.store import ConfigStore, describe_config
 
 log = logging.getLogger("ptmanager.llm")
@@ -66,13 +75,15 @@ json 字段：
 - watch_dir：辅种种子监控目录（可选）
 - tmdb_key、llm_key、assrt_token、opensubtitles_key：TMDB API Key、DeepSeek API Key、伪射手 Assrt Token、OpenSubtitles API Key
 - http_proxy、telegram_proxy：通用代理、Telegram/TMDB 代理
+- user_agent：所有 PT 站点共用的浏览器 User-Agent（如用户发送了 User-Agent 或 UA，原样填入并去掉开头的 "User-Agent:" 标签）
 - language：目录语言（zh 或 en）
 - checkin_cron：5 段 cron 签到时间
+- reseed_hours、reseed_pause_seconds、reseed_max_locals、reseed_cooldown_days：可选的辅种降频数字参数（定时辅种间隔小时、请求间隔秒数、每轮单站最多搜索部数、同片冷却天数）
 - update_repository、update_branch、update_token：Git 更新仓库、分支、Token
 - reseed_enabled、update_enabled、enforce_subfolder、tidy_orphans、subtitles_enabled、subtitles_skip_embedded、qb_no_auth：可选布尔开关
-- sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。（注：所有已配置站点默认统一参与辅种和搜索，无需配置 search 开关。）
+- sites：数组，每项支持 id、name、url、cookie、proxy、checkin（布尔）、checkin_method（GET/POST）、checkin_path、checkin_body（对象）、remove（布尔，true 表示删除站点）。（注：所有已配置站点默认统一参与辅种和搜索，无需配置 search 开关；UA 为全局通用配置，统一放顶层 user_agent，Cookie 按站点分别配置。）
 
-示例：{"intent":"config","action_site":"","action_query":"","action_indices":[],"action_torrent_id":"","action_lines":0,"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
+示例：{"intent":"config","action_site":"","action_query":"","action_indices":[],"action_torrent_id":"","action_lines":0,"reply":"","qb_url":"","qb_username":"","qb_password":"","qb_prefix":"","download_path":"","hardlink_path":"","mirror_root":"","watch_dir":"","tmdb_key":"","llm_key":"","http_proxy":"","telegram_proxy":"","user_agent":"","language":"","checkin_cron":"","update_repository":"","update_branch":"","update_token":"","sites":[]}
 当前配置如下（所有密钥仅标明是否已填写）：
 """
 
@@ -100,11 +111,22 @@ _FIELDS = {
     "opensubtitles_key": ("subtitles", "opensubtitles_api_key"),
     "http_proxy": ("http", "proxy"),
     "telegram_proxy": ("telegram", "proxy"),
+    "user_agent": ("http", "user_agent"),
     "language": ("library", "language"),
     "checkin_cron": ("scheduler", "checkin_cron"),
     "update_repository": ("update", "repository"),
     "update_branch": ("update", "branch"),
     "update_token": ("update", "token"),
+}
+
+_INT_FIELDS = {
+    "reseed_hours": ("scheduler", "reseed_hours"),
+    "reseed_max_locals": ("reseed", "max_locals_per_run"),
+    "reseed_cooldown_days": ("reseed", "search_cooldown_days"),
+}
+
+_FLOAT_FIELDS = {
+    "reseed_pause_seconds": ("reseed", "pause_seconds"),
 }
 
 _BOOL_FIELDS = {
@@ -251,15 +273,17 @@ def configure(
 def apply_config_patch(store: ConfigStore, patch: dict) -> list[str] | None:
     """返回变更说明。什么都没提到时返回 None，提到了但值相同返回空列表。"""
     fields = _normalize_fields(patch)
+    numbers = _normalize_numbers(patch)
     bools = _normalize_bools(patch)
     qb_no_auth = _optional_bool(patch.get("qb_no_auth")) is True
     sites = _normalize_sites(patch.get("sites"))
-    if not fields and not bools and not sites and not qb_no_auth:
+    if not fields and not numbers and not bools and not sites and not qb_no_auth:
         return None
     before = store.get()
 
     def mutate(raw: dict) -> None:
         _write_fields(raw, fields)
+        _write_numbers(raw, numbers)
         _write_bools(raw, bools)
         if qb_no_auth:
             block = raw.get("qbittorrent")
@@ -271,7 +295,15 @@ def apply_config_patch(store: ConfigStore, patch: dict) -> list[str] | None:
         _write_sites(raw, sites)
 
     store.edit(mutate)
-    return _diff(before, store.get(), _patch_secrets(patch))
+    after = store.get()
+    if before.http.user_agent != after.http.user_agent:
+        clear_site_cooldown(None)
+    else:
+        old_cookies = {site.id: site.cookie for site in before.sites}
+        for site in after.sites:
+            if old_cookies.get(site.id) != site.cookie:
+                clear_site_cooldown(site.id)
+    return _diff(before, after, _patch_secrets(patch))
 
 
 def parse_model_json(text: str) -> dict:
@@ -364,6 +396,12 @@ def _normalize_fields(patch: dict) -> dict[str, str]:
             value = value.replace("\n", "").replace("\r", "").strip()
         if key in _ASCII_SECRET_FIELDS and not value.isascii():
             raise ValueError(f"{key} 包含非 ASCII 字符，请检查是否填写正确")
+        if key == "user_agent":
+            value = clean_user_agent(value)
+            if not value or _is_secret_placeholder(value):
+                continue
+            if not value.isascii():
+                raise ValueError("User-Agent 不能包含中文或非 ASCII 字符")
         if key == "qb_url":
             value = _with_scheme(value, "http://")
         elif key in {"http_proxy", "telegram_proxy"}:
@@ -376,6 +414,49 @@ def _normalize_fields(patch: dict) -> dict[str, str]:
             value = " ".join(value.split())
         fields[key] = value
     return fields
+
+
+def _normalize_numbers(patch: dict) -> dict[str, int | float]:
+    result: dict[str, int | float] = {}
+    for key in _INT_FIELDS:
+        raw = patch.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} 必须是整数")
+        if isinstance(raw, int):
+            if raw > 0:
+                result[key] = raw
+            continue
+        text = str(raw).strip()
+        if not text or _is_empty_placeholder(text):
+            continue
+        try:
+            num = int(text)
+        except ValueError as exc:
+            raise ValueError(f"{key} 必须是整数") from exc
+        if num > 0:
+            result[key] = num
+    for key in _FLOAT_FIELDS:
+        raw = patch.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} 必须是数字")
+        if isinstance(raw, (int, float)):
+            if raw >= 0:
+                result[key] = float(raw)
+            continue
+        text = str(raw).strip()
+        if not text or _is_empty_placeholder(text):
+            continue
+        try:
+            num = float(text)
+        except ValueError as exc:
+            raise ValueError(f"{key} 必须是数字") from exc
+        if num >= 0:
+            result[key] = num
+    return result
 
 
 def _normalize_bools(patch: dict) -> dict[str, bool]:
@@ -480,6 +561,17 @@ def _write_fields(raw: dict, fields: dict[str, str]) -> None:
         block[name] = value
 
 
+def _write_numbers(raw: dict, numbers: dict[str, int | float]) -> None:
+    mapping = {**_INT_FIELDS, **_FLOAT_FIELDS}
+    for key, value in numbers.items():
+        section, name = mapping[key]
+        block = raw.get(section)
+        if not isinstance(block, dict):
+            block = {}
+            raw[section] = block
+        block[name] = value
+
+
 def _write_bools(raw: dict, bools: dict[str, bool]) -> None:
     for key, value in bools.items():
         section, name = _BOOL_FIELDS[key]
@@ -536,7 +628,7 @@ def _write_sites(raw: dict, sites: list[dict]) -> None:
         if item["name"]:
             found["name"] = item["name"]
         if item["cookie"]:
-            found["cookie"] = item["cookie"]
+            found["cookie"] = merge_cookie_update(str(found.get("cookie") or ""), item["cookie"])
         if item["proxy"]:
             found["proxy"] = item["proxy"]
         if item["checkin"] is not None or item["checkin_method"] or item["checkin_path"] or item["checkin_body"] is not None:
@@ -624,12 +716,28 @@ def _diff(before: AppConfig, after: AppConfig, secrets: list[str]) -> list[str]:
         lines.append("模型 Key：已填写" if after.llm.api_key else "模型 Key：未填写")
     if before.http.proxy != after.http.proxy:
         lines.append(f"HTTP 代理：{show(after.http.proxy) or '未设置'}")
+    if before.http.user_agent != after.http.user_agent:
+        lines.append(
+            f"通用 User-Agent：{summarize_user_agent(after.http.user_agent) if after.http.user_agent else '未设置（跟随浏览器指纹）'}"
+        )
     if before.telegram.proxy != after.telegram.proxy:
         lines.append(f"Telegram 代理：{show(after.telegram.proxy) or '未设置'}")
     if before.library.language != after.library.language:
         lines.append("目录语言：" + ("中文" if after.library.language == "zh" else "英文"))
     if before.scheduler.checkin_cron != after.scheduler.checkin_cron:
         lines.append(f"签到时间：{after.scheduler.checkin_cron}")
+    if (
+        before.scheduler.reseed_hours != after.scheduler.reseed_hours
+        or before.reseed.pause_seconds != after.reseed.pause_seconds
+        or before.reseed.max_locals_per_run != after.reseed.max_locals_per_run
+        or before.reseed.search_cooldown_days != after.reseed.search_cooldown_days
+    ):
+        lines.append(
+            f"辅种频率：每 {after.scheduler.reseed_hours} 小时，"
+            f"间隔 {after.reseed.pause_seconds:g}s，"
+            f"每轮最多 {after.reseed.max_locals_per_run} 部，"
+            f"{after.reseed.search_cooldown_days} 天内不重搜"
+        )
     if before.update.enabled != after.update.enabled:
         lines.append("自动更新：" + ("开" if after.update.enabled else "关"))
     if before.update.repository != after.update.repository:
