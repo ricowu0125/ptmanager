@@ -3,7 +3,7 @@
 跑在 NAS 上的 PT 自动化管理工具。用 Telegram 机器人操作，接入 DeepSeek 解析整段自然语言配置，支持 Git 热更新（无需重启 Docker）。
 
 - 每天给 NexusPHP 站点自动签到（无独立签到页的站点自动首页保活）
-- 支持 Telegram 卡片式搜片（`/search`）与点按按钮直接下载推送给 qBittorrent（`/dl`），以及实时下载进度条查询（`/progress`）
+- 支持 Telegram 卡片式搜片（`/search`）、点按按钮下载（`/dl`），以及**直接发送种子下载 URL / 详情页链接 / 磁力链或上传 `.torrent` 文件**立即推送给 qBittorrent 开始下载，并提供实时下载进度条查询（`/progress`）
 - 自动将 qBittorrent 布局设为「创建子文件夹」，整理已有/历史遗留的各类裸视频文件（全面支持 `.mkv`/`.mp4`/`.avi`/`.mov`/`.m4v`/`.ts`/`.m2ts`/`.mts`/`.tp`/`.trp`/`.mpg`/`.mpeg`/`.vob`/`.rmvb`/`.rm`/`.wmv`/`.asf`/`.flv`/`.f4v`/`.webm`/`.3gp`/`.ogv`/`.ogm`/`.divx`/`.iso` 等 30 种常见视频后缀），并自动将单集连载剧合并进同一季文件夹
 - qBittorrent 下完后，确认本地文件存在且大小一致（仅处理配置下载目录内的影音任务，已有同 inode 硬链接自动跳过），按 TMDB 中文标准片名硬链接到统一目录（支持蓝光 BDMV 与 DVD `VIDEO_TS` 原盘，复用已有 `Season N` 目录），并**自动检测内封/外挂中文字幕（原生解析 MKV/WebM/MP4/MOV/TS/M2TS/AVI/WMV/FLV 等容器）、为缺字幕影片下载 UTF-8 中文字幕**
 - 硬链接之后自动跨站辅种（所有已配置站点默认参与），校验到 100% 才开始做种
@@ -63,7 +63,7 @@ DeepSeek 会自动把整段文本拆分成各站点 Cookie、qB 地址/账密、
 ```text
 /status            查看运行仪表盘（含快捷操作按钮）
 /search 关键词     搜索 PT 种子并返回卡片与下载按钮（/search go 一键下最优）
-/dl 编号           下载搜索结果并推送给 qB（如 /dl 1 3，无参数重看列表）
+/dl 编号或链接     下载搜索结果或种子下载 URL / 磁力链并推送给 qB（也可直接发送链接或上传 .torrent 文件）
 /progress          查看 qB 正在下载的任务进度条与实时速率（简写 /p）
 /checkin [站点]    立即签到
 /link              预览硬链接

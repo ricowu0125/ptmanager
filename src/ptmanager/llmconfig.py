@@ -46,7 +46,7 @@ json 字段：
 - intent：用户意图，必须是以下之一：
   - "config"：用户在提供或修改配置（站点、Cookie、qB、路径、Key、代理、开关等）
   - "search"：搜索 PT 站点种子并返回候选列表（用户说「搜一下/找一下某某电影/剧集」时使用，必填 action_query，可选 action_site）
-  - "download"：从最近搜索结果中按编号下载种子并推送给 qBittorrent（用户说「下载第 1 个」「下 2 和 3」时填 action_indices 整数数组；若用户给了站点和种子 ID，填 action_site 和 action_torrent_id）
+  - "download"：下载种子并推送给 qBittorrent（用户说「下载第 1 个」「下 2 和 3」时填 action_indices 整数数组；若用户给了站点和种子 ID，填 action_site 和 action_torrent_id；若用户给了种子下载 URL / 详情页链接 / 磁力链，填 action_url）
   - "search_download"：用户明确要求**搜索并直接自动下载推送给 qB**（如「搜一下哈利波特 S01E03 直接下到 qb」「帮我找沙丘2 2160p 并下载」；必填 action_query，可选 action_site）
   - "progress"：查询 qBittorrent 当前正在下载的任务进度、下载速度和剩余时间（如「看看下载进度」「正在下什么」「下完了吗」）
   - "status"：查看当前运行状态 / qB / 签到与辅种状态
@@ -65,6 +65,7 @@ json 字段：
 - action_query：intent 为 search / search_download / sub_preview / sub_go 时的关键词（去掉「帮我搜一下」「下到qb」「补字幕」等口语，只留片名/剧名/季集/清晰度等有效词）
 - action_indices：intent 为 download 时的候选编号整数数组（例如 [1] 或 [1, 3]）
 - action_torrent_id：intent 为 download 时若用户直接给出了站点种子数字 ID 则填写
+- action_url：intent 为 download 时若用户给出了种子下载 URL、详情页 URL 或磁力链则原样填写（不要在 reply 中复述含 passkey/token 的链接）
 - action_lines：intent 为 logs 时可选的行数（整数）
 - reply：给用户的一句中文
 - qb_url、qb_username、qb_password：qBittorrent 地址、用户名、密码（若用户说明免登录/不用账号密码，设 qb_no_auth 为 true）
@@ -329,6 +330,7 @@ def parse_model_json(text: str) -> dict:
 def redact(text: str, secrets: list[str]) -> str:
     for secret in sorted({item for item in secrets if len(item) >= 4}, key=len, reverse=True):
         text = text.replace(secret, "已填写")
+    text = re.sub(r"(?i)((?:passkey|authkey|torrent_pass|downhash)=)[^&\s\"']+", r"\1***", text)
     return text
 
 

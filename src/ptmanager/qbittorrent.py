@@ -152,6 +152,37 @@ class QbittorrentClient:
         if body not in {"", "Ok.", "Ok"}:
             raise QbError(f"添加种子失败：{body[:300]}")
 
+    def add_url(
+        self,
+        url: str,
+        *,
+        save_path: str,
+        category: str,
+        tags: list[str],
+        stopped: bool,
+        content_layout: str = "Original",
+    ) -> None:
+        self._ensure()
+        form: dict[str, str] = {
+            "urls": url,
+            "skip_checking": "false",
+            "contentLayout": content_layout,
+            "tags": ",".join(tags),
+        }
+        if save_path:
+            form["savepath"] = save_path
+            form["autoTMM"] = "false"
+        if content_layout == "Original":
+            form["root_folder"] = "true"
+        if category:
+            form["category"] = category
+        if stopped:
+            form.update(_stop_fields(self._version or ""))
+        response = self._request("POST", "/api/v2/torrents/add", data=form)
+        body = response.text.strip()
+        if body not in {"", "Ok.", "Ok"}:
+            raise QbError(f"添加下载链接失败：{body[:300]}")
+
     def recheck(self, infohash: str) -> None:
         self._ensure()
         self._request("POST", "/api/v2/torrents/recheck", data={"hashes": infohash})

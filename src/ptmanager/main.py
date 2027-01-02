@@ -54,10 +54,12 @@ def main(argv: list[str] | None = None) -> int:
     search_cmd.add_argument("--site", help="只搜索指定站点 id")
     search_cmd.add_argument("--limit", type=int, default=10, help="最多显示条数")
     search_cmd.add_argument("--go", action="store_true", help="搜索后自动选最合适种子推送给 qBittorrent")
-    dl_cmd = commands.add_parser("download", help="按最近搜索编号或站点种子 ID 下载并推送到 qBittorrent")
+    dl_cmd = commands.add_parser("download", help="按最近搜索编号、种子下载链接或本地 .torrent 文件推送到 qBittorrent")
     dl_cmd.add_argument("indices", nargs="*", type=int, help="搜索结果编号（可多个）")
     dl_cmd.add_argument("--site", help="直接下载时的站点 id")
     dl_cmd.add_argument("--id", dest="torrent_id", help="直接下载时的种子 ID")
+    dl_cmd.add_argument("--url", action="append", default=[], help="种子下载 URL 或磁力链接（可多次指定）")
+    dl_cmd.add_argument("--file", dest="torrent_file", help="本地 .torrent 种子文件路径")
     commands.add_parser("progress", help="查看 qBittorrent 正在下载的任务进度")
     sub_cmd = commands.add_parser("sub", help="检查并补齐硬链接媒体库中的中文字幕")
     sub_cmd.add_argument("--dry-run", action="store_true", help="只扫描缺字幕影片，不下载")
@@ -99,7 +101,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "download":
             results = runner.run(
                 "download",
-                lambda: _download(config, db, args.indices, site_id=args.site, torrent_id=args.torrent_id),
+                lambda: _download(
+                    config,
+                    db,
+                    args.indices,
+                    site_id=args.site,
+                    torrent_id=args.torrent_id,
+                    urls=args.url,
+                    torrent_file=args.torrent_file,
+                ),
             )
         elif args.cmd == "progress":
             results = _progress(config)
@@ -245,16 +255,25 @@ def _download(
     *,
     site_id: str | None,
     torrent_id: str | None,
+    urls: list[str] | None = None,
+    torrent_file: str | None = None,
 ) -> list[StepResult]:
     service = SearchService(config, db)
-    if not indices and not torrent_id:
+    if not indices and not torrent_id and not urls and not torrent_file:
         return service.show_cached()
     try:
         with open_qb(config) as qb:
+            if torrent_file:
+                path = Path(torrent_file).expanduser()
+                if not path.is_file():
+                    return [StepResult("error", f"找不到种子文件：{path}")]
+                return service.download_from_file(qb, path.read_bytes(), filename=path.name)
+            if urls:
+                return service.download_from_urls(qb, list(urls))
             if site_id and torrent_id:
                 return service.download_direct(qb, site_id, torrent_id)
             return service.download_by_indices(qb, indices)
-    except QbError as exc:
+    except (QbError, OSError) as exc:
         return [StepResult("error", str(exc))]
 
 

@@ -28,6 +28,7 @@ from ptmanager.reseed import ReseedService, clear_site_cooldown
 from ptmanager.runner import BusyError, Runner
 from ptmanager.search import (
     SearchService,
+    extract_download_urls,
     parse_download_args,
     parse_download_indices,
     parse_search_args,
@@ -36,7 +37,7 @@ from ptmanager.search import (
 from ptmanager.sites.nexusphp import is_placeholder
 from ptmanager.store import ConfigStore
 from ptmanager.subtitles import SubtitleService
-from ptmanager.telegram import BotReply, ReplyPayload, TelegramBot
+from ptmanager.telegram import BotReply, ReplyPayload, TelegramBot, TorrentUpload
 from ptmanager.timeutil import now_text, today_text
 from ptmanager.tmdb import TmdbClient
 from ptmanager.ui import (
@@ -333,15 +334,27 @@ def run_service(config_path: Path) -> None:
         indices: list[int] | None = None,
         site_id: str | None = None,
         torrent_id: str | None = None,
+        urls: list[str] | None = None,
     ) -> BotReply:
         current = store.get()
+        if urls:
+            def work_urls() -> list[StepResult]:
+                service = SearchService(current, db)
+                try:
+                    with open_qb(current) as qb:
+                        return service.download_from_urls(qb, urls)
+                except QbError as exc:
+                    return [StepResult("error", str(exc))]
+
+            return render_download_results(locked("download", work_urls))
+
         if not indices and not torrent_id:
             rows = db.list_search_results()
             if not rows:
                 return render_notice_card(
                     "暂无搜索缓存",
                     "🔍",
-                    "还没有搜索记录。先发 /search 关键词，或直接说「帮我搜一下哈利波特」。",
+                    "还没有搜索记录。先发 /search 关键词，或直接发送种子下载链接 / 上传 .torrent 文件开始下载。",
                 )
             query = str(rows[0].get("query") or "")
             return render_search_page(query, rows, page=1)
@@ -365,6 +378,20 @@ def run_service(config_path: Path) -> None:
 
         return render_download_results(locked("download", work))
 
+    def torrent_upload_card(upload: TorrentUpload) -> BotReply:
+        notifier.send(f"📦 收到种子文件「{upload.filename}」，正在解析并推送给 qBittorrent，请稍候...")
+        current = store.get()
+
+        def work() -> list[StepResult]:
+            service = SearchService(current, db)
+            try:
+                with open_qb(current) as qb:
+                    return service.download_from_file(qb, upload.data, filename=upload.filename)
+            except QbError as exc:
+                return [StepResult("error", str(exc))]
+
+        return render_download_results(locked("download", work))
+
     def search_command(arg: str) -> BotReply:
         query, site_id, auto_download = parse_search_args(arg)
         if not query:
@@ -378,6 +405,11 @@ def run_service(config_path: Path) -> None:
         return search_card(query, site_id=site_id, auto_download=auto_download)
 
     def download_command(arg: str) -> BotReply:
+        urls = extract_download_urls(arg, strict_torrent_only=False)
+        if urls:
+            count_note = f"（共 {len(urls)} 条）" if len(urls) > 1 else ""
+            notifier.send(f"⬇️ 正在从链接获取种子并推送给 qBittorrent{count_note}，请稍候...")
+            return download_card(urls=urls)
         indices, site_id, torrent_id = parse_download_args(arg)
         if not indices and not torrent_id:
             return download_card()
@@ -551,10 +583,18 @@ def run_service(config_path: Path) -> None:
                 indices.extend(parse_download_indices(raw_indices))
             raw_site = str(data.get("action_site") or "").strip()
             raw_tid = str(data.get("action_torrent_id") or "").strip()
+            raw_url = data.get("action_url")
+            urls: list[str] = []
+            if isinstance(raw_url, list):
+                for item in raw_url:
+                    urls.extend(extract_download_urls(str(item or ""), strict_torrent_only=False))
+            elif isinstance(raw_url, str) and raw_url.strip():
+                urls.extend(extract_download_urls(raw_url, strict_torrent_only=False))
             reply = download_card(
                 indices=indices or None,
                 site_id=raw_site or None,
                 torrent_id=raw_tid or None,
+                urls=urls or None,
             )
         elif intent == "checkin":
             raw_site = str(data.get("action_site") or "").strip()
@@ -834,6 +874,7 @@ def run_service(config_path: Path) -> None:
             bot.poll_once(
                 lambda user, text: execute(text, user, store, actions),
                 on_callback=handle_callback,
+                on_torrent=lambda _user, upload: torrent_upload_card(upload),
                 timeout=15,
             )
             if store.revision != last_revision:

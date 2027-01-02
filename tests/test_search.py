@@ -224,3 +224,302 @@ def test_arg_parsers_and_bot_commands_and_llm_search_intents(tmp_path):
     assert dispatched[0][0] == "search_download"
     assert dispatched[0][1]["action_query"] == "沙丘2 2160p"
     assert "已推送到 qB" in out
+
+
+def test_download_from_uploaded_torrent_file_detects_site_from_tracker_and_dedupes(tmp_path):
+    raw = make_torrent(
+        "Interstellar.2014.2160p.REMUX",
+        [(("Interstellar.2014.mkv",), 500)],
+        source=b"aud",
+        announce=b"https://t.audiences.me/announce.php?passkey=secret",
+    )
+    site = SiteConfig(id="audiences_me", name="观众", url="https://audiences.me", cookie="uid=1")
+    config = AppConfig(
+        data_dir=str(tmp_path / "data"),
+        qbittorrent=QbConfig(enforce_subfolder=True),
+        paths=PathConfig(qb_prefix="/downloads", local_prefix=str(tmp_path / "down")),
+        sites=[site],
+    )
+    db = Database(tmp_path / "data" / "pt.db")
+    qb = FakeQB()
+    service = SearchService(config, db)
+
+    res = service.download_from_file(qb, raw, filename="Interstellar.torrent")
+    assert len(qb.added) == 1
+    assert qb.added[0]["save_path"] == "/downloads"
+    assert qb.added[0]["content_layout"] == "Subfolder"
+    assert qb.added[0]["stopped"] is False
+    assert DOWNLOAD_TAG in qb.added[0]["tags"]
+    assert "from-audiences_me" in qb.added[0]["tags"]
+    assert any("来自 观众" in item.message and "Interstellar.2014.2160p.REMUX" in item.message for item in res)
+
+    # 重复上传同一份种子自动提示已存在
+    dup = service.download_from_file(qb, raw, filename="Interstellar.torrent")
+    assert len(qb.added) == 1
+    assert any("已在 qBittorrent 中" in item.message for item in dup)
+
+    # 非法文件给出清晰错误
+    bad = service.download_from_file(qb, b"<html>not a torrent</html>", filename="bad.torrent")
+    assert bad[0].level == "error"
+    assert "解析失败" in bad[0].message
+
+
+def test_download_from_urls_handles_site_details_passkey_external_and_magnet(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from ptmanager.config import HttpConfig
+
+    raw_site = make_torrent("Dune.2021.2160p", [(("Dune.mkv",), 300)], source=b"s1")
+    raw_pk = make_torrent("Arrival.2016.2160p", [(("Arrival.mkv",), 250)], source=b"s2")
+    raw_ext = make_torrent("Blade.Runner.2049", [(("BR2049.mkv",), 400)], source=b"ext")
+    seen_reqs: list[dict[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_reqs.append(
+                {
+                    "path": self.path,
+                    "cookie": "; ".join(self.headers.get_all("Cookie") or []),
+                    "ua": self.headers.get("User-Agent", ""),
+                }
+            )
+            if self.path == "/download.php?id=763708":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-bittorrent")
+                self.end_headers()
+                self.wfile.write(raw_site)
+                return
+            if self.path == "/download.php?id=888&passkey=secret_pk_123":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-bittorrent")
+                self.end_headers()
+                self.wfile.write(raw_pk)
+                return
+            if self.path == "/files/br2049.torrent":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-bittorrent")
+                self.end_headers()
+                self.wfile.write(raw_ext)
+                return
+            self.send_response(403)
+            self.end_headers()
+            self.wfile.write(b"Just a moment...")
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        custom_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"
+        site_with_cookie = SiteConfig(id="aud", name="观众", url=base, cookie="c_secure_uid=42")
+        config = AppConfig(
+            data_dir=str(tmp_path / "data"),
+            http=HttpConfig(user_agent=custom_ua),
+            paths=PathConfig(qb_prefix="/downloads", local_prefix=str(tmp_path / "down")),
+            sites=[site_with_cookie],
+        )
+        db = Database(tmp_path / "data" / "pt.db")
+        qb = FakeQB()
+        service = SearchService(config, db)
+
+        # 1) 站点详情页 URL 自动转为 download.php 并带出 Cookie + 通用 UA
+        res1 = service.download_from_url(qb, f"{base}/details.php?id=763708&hit=1")
+        assert res1[0].level == "ok"
+        assert "Dune.2021.2160p" in res1[0].message
+        assert seen_reqs[0]["path"] == "/download.php?id=763708"
+        assert "c_secure_uid=42" in seen_reqs[0]["cookie"]
+        assert seen_reqs[0]["ua"] == custom_ua
+
+        # 2) 无 Cookie 站点，但链接带 passkey -> 直接下载成功；不带 passkey -> 清晰提示；失败不泄露 passkey
+        site_no_cookie = SiteConfig(id="hdh", name="HDHome", url=base, cookie="")
+        svc_no_ck = SearchService(config.model_copy(update={"sites": [site_no_cookie]}), db)
+        res2 = svc_no_ck.download_from_url(qb, f"{base}/download.php?id=888&passkey=secret_pk_123")
+        assert res2[0].level == "ok"
+        assert "Arrival.2016.2160p" in res2[0].message
+
+        res_missing_auth = svc_no_ck.download_from_url(qb, f"{base}/download.php?id=888")
+        assert res_missing_auth[0].level == "error"
+        assert "Cookie" in res_missing_auth[0].message
+
+        res_403 = svc_no_ck.download_from_url(qb, f"{base}/blocked?passkey=secret_pk_123")
+        assert res_403[0].level == "error"
+        assert "secret_pk_123" not in res_403[0].message
+
+        # 3) 未配置外部域名直链 -> 同样正常下载并推送
+        svc_ext = SearchService(config.model_copy(update={"sites": []}), db)
+        res_ext = svc_ext.download_from_url(qb, f"{base}/files/br2049.torrent")
+        assert res_ext[0].level == "ok"
+        assert "Blade.Runner.2049" in res_ext[0].message
+
+        # 4) 磁力链（40 位 hex 与 32 位 base32）+ 去重
+        hex_magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Oppenheimer+2023"
+        res_mag = service.download_from_url(qb, hex_magnet)
+        assert res_mag[0].level == "ok"
+        assert "Oppenheimer 2023" in res_mag[0].message
+        assert len(qb.added_urls) == 1
+        assert qb.added_urls[0]["content_layout"] == "Subfolder"
+        assert qb.added_urls[0]["stopped"] is False
+
+        dup_mag = service.download_from_url(qb, hex_magnet)
+        assert dup_mag[0].level == "info"
+        assert "已在 qBittorrent 中" in dup_mag[0].message
+
+        b32_magnet = "magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U&dn=Base32Movie"
+        res_b32 = service.download_from_url(qb, b32_magnet)
+        assert res_b32[0].level == "ok"
+        assert len(qb.added_urls) == 2
+        assert len(qb.added_urls[1]["hash"]) == 40
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_direct_url_paste_routes_to_download_without_llm_and_telegram_torrent_upload(tmp_path):
+    import json
+    import httpx
+    from ptmanager.config import TelegramConfig
+    from ptmanager.qbittorrent import QbittorrentClient
+    from ptmanager.search import extract_download_urls
+    from ptmanager.telegram import BotReply, TelegramBot, TorrentUpload
+
+    # 纯下载链接直接拦截走 download，不发给 DeepSeek（避免泄露 passkey）
+    assert extract_download_urls("https://audiences.me/download.php?id=12&passkey=abc", strict_torrent_only=True) == [
+        "https://audiences.me/download.php?id=12&passkey=abc"
+    ]
+    assert extract_download_urls("https://audiences.me/details.php?id=763708&hit=1", strict_torrent_only=True) == [
+        "https://audiences.me/details.php?id=763708&hit=1"
+    ]
+    assert extract_download_urls(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        strict_torrent_only=True,
+    )
+    # 站点配置消息不得被误拦截为下载链接
+    assert extract_download_urls("https://audiences.me/index.php cookie: uid=1", strict_torrent_only=True) == []
+    assert extract_download_urls("https://audiences.me", strict_torrent_only=True) == []
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("telegram:\n  allowed_user_ids: [1]\n", encoding="utf-8")
+    store = ConfigStore(cfg_path)
+    routed: list[tuple[str, str]] = []
+    actions = CommandActions(
+        status=lambda: "ok",
+        checkin=lambda _s: "ok",
+        link=lambda _g: "ok",
+        reseed=lambda _g: "ok",
+        reload=lambda: "ok",
+        update=lambda: "ok",
+        configure=lambda t: (routed.append(("llm", t)), "LLM")[1],
+        download=lambda a: (routed.append(("dl", a)), "DL")[1],
+    )
+    assert execute("https://hdhome.org/download.php?id=55&passkey=pk", 1, store, actions) == "DL"
+    assert execute("https://audiences.me/index.php cookie: uid=1", 1, store, actions) == "LLM"
+    assert routed == [
+        ("dl", "https://hdhome.org/download.php?id=55&passkey=pk"),
+        ("llm", "https://audiences.me/index.php cookie: uid=1"),
+    ]
+
+    # Telegram 上传 .torrent 文件接收、权限校验与回复
+    raw_torrent = make_torrent("Uploaded.Movie.2026", [(("Uploaded.Movie.2026.mkv",), 128)], source=b"tg")
+    sent_messages: list[str] = []
+    received_uploads: list[TorrentUpload] = []
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/getUpdates"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {
+                            "update_id": 100,
+                            "message": {
+                                "from": {"id": 999},
+                                "chat": {"id": 999},
+                                "document": {
+                                    "file_id": "bad_stranger",
+                                    "file_name": "stranger.torrent",
+                                    "file_size": 100,
+                                },
+                            },
+                        },
+                        {
+                            "update_id": 101,
+                            "message": {
+                                "from": {"id": 5},
+                                "chat": {"id": 5},
+                                "document": {
+                                    "file_id": "too_big",
+                                    "file_name": "huge.torrent",
+                                    "file_size": 20 * 1024 * 1024,
+                                },
+                            },
+                        },
+                        {
+                            "update_id": 102,
+                            "message": {
+                                "from": {"id": 5},
+                                "chat": {"id": 5},
+                                "document": {
+                                    "file_id": "valid_tid",
+                                    "file_name": "Uploaded.Movie.2026.torrent",
+                                    "file_size": len(raw_torrent),
+                                    "mime_type": "application/x-bittorrent",
+                                },
+                            },
+                        },
+                    ],
+                },
+            )
+        if path.endswith("/getFile"):
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "documents/file_1.torrent"}})
+        if path.endswith("/documents/file_1.torrent"):
+            return httpx.Response(200, content=raw_torrent)
+        if path.endswith("/sendMessage"):
+            sent_messages.append(json.loads(request.content.decode("utf-8"))["text"])
+        return httpx.Response(200, json={"ok": True, "result": {}})
+
+    bot_cfg = AppConfig(telegram=TelegramConfig(token="123:abc", allowed_user_ids=[5]))
+    bot = TelegramBot(lambda: bot_cfg, transport=httpx.MockTransport(tg_handler))
+    bot.poll_once(
+        lambda _u, _t: "",
+        on_torrent=lambda _u, up: (received_uploads.append(up), BotReply(f"收到:{up.filename}"))[1],
+        timeout=0,
+    )
+    assert len(received_uploads) == 1
+    assert received_uploads[0].filename == "Uploaded.Movie.2026.torrent"
+    assert received_uploads[0].data == raw_torrent
+    assert any("超过 16 MB" in msg for msg in sent_messages)
+    assert any("收到:Uploaded.Movie.2026.torrent" in msg for msg in sent_messages)
+
+    # QbittorrentClient.add_url 表单参数校验
+    qb_calls: list[tuple[str, str]] = []
+
+    def qb_handler(request: httpx.Request) -> httpx.Response:
+        qb_calls.append((request.url.path, request.content.decode("utf-8")))
+        if request.url.path == "/api/v2/app/version":
+            return httpx.Response(200, text="v5.0.4")
+        return httpx.Response(200, text="Ok.")
+
+    qb_client = QbittorrentClient("http://127.0.0.1:8080", "", "")
+    qb_client._client = httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.MockTransport(qb_handler))
+    try:
+        qb_client.add_url(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            save_path="/downloads",
+            category="",
+            tags=[DOWNLOAD_TAG],
+            stopped=False,
+            content_layout="Subfolder",
+        )
+    finally:
+        qb_client.close()
+    add_body = next(body for path, body in qb_calls if path == "/api/v2/torrents/add")
+    assert "urls=magnet" in add_body
+    assert "contentLayout=Subfolder" in add_body
+    assert "savepath=%2Fdownloads" in add_body
+    assert "tags=ptmanager-dl" in add_body
+    assert "stopped=" not in add_body

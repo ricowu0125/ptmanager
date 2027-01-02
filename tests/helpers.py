@@ -6,7 +6,12 @@ from ptmanager.bencode import bencode
 from ptmanager.torrent import parse_torrent
 
 
-def make_torrent(name: str, files: list[tuple[tuple[str, ...], int]], source: bytes = b"a") -> bytes:
+def make_torrent(
+    name: str,
+    files: list[tuple[tuple[str, ...], int]],
+    source: bytes = b"a",
+    announce: bytes = b"http://tracker.example/announce",
+) -> bytes:
     info = {
         b"name": name.encode("utf-8"),
         b"piece length": 16384,
@@ -17,7 +22,7 @@ def make_torrent(name: str, files: list[tuple[tuple[str, ...], int]], source: by
             for parts, size in files
         ],
     }
-    return bencode({b"announce": b"http://tracker.example/announce", b"info": info})
+    return bencode({b"announce": announce, b"info": info})
 
 
 def write_file(root: Path, rel: str, size: int) -> Path:
@@ -32,6 +37,7 @@ class FakeQB:
         self.torrents_data: list[dict] = []
         self.files_data: dict[str, list[dict]] = {}
         self.added: list[dict] = []
+        self.added_urls: list[dict] = []
         self.rechecked: list[str] = []
         self.started: list[str] = []
         self.deleted: list[str] = []
@@ -86,6 +92,44 @@ class FakeQB:
                 "size": parsed.total_bytes,
             }
         )
+
+    def add_url(
+        self,
+        url: str,
+        *,
+        save_path: str,
+        category: str,
+        tags: list[str],
+        stopped: bool,
+        content_layout: str = "Original",
+    ) -> None:
+        from ptmanager.search import _parse_magnet
+
+        infohash, dn = _parse_magnet(url)
+        self.added_urls.append(
+            {
+                "url": url,
+                "hash": infohash,
+                "save_path": save_path,
+                "category": category,
+                "tags": tags,
+                "stopped": stopped,
+                "content_layout": content_layout,
+            }
+        )
+        if infohash:
+            self.torrents_data.append(
+                {
+                    "hash": infohash,
+                    "name": dn or infohash[:12],
+                    "progress": 0,
+                    "state": "metaDL",
+                    "save_path": save_path,
+                    "category": category,
+                    "tags": ",".join(tags),
+                    "size": 0,
+                }
+            )
 
     def recheck(self, infohash: str) -> None:
         self.rechecked.append(infohash)

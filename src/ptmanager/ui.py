@@ -123,6 +123,7 @@ def render_help_card() -> BotReply:
             "• <code>/search @站点id 关键词</code>：只在指定站点搜索\n"
             "• <code>/search go 关键词</code>：搜索并自动选最优种子推送给 qB\n"
             "• <code>/dl 1</code> 或 <code>/dl 1 3</code>：按编号下载；发 <code>/dl</code> 重看上次列表\n"
+            "• <code>/dl 种子URL或磁力链</code>：从链接直接下到 qB（也可直接粘贴下载链接，或直接上传 <code>.torrent</code> 文件）\n"
             "• <code>/progress</code>（简写 <code>/p</code>）：查看 qB 正在下载的任务进度与实时速度"
             "</blockquote>",
             "<b>🔗 媒体库整理与字幕</b>\n"

@@ -32,6 +32,7 @@ class ParsedTorrent:
     infohash: str
     name: str
     files: tuple[FileNode, ...]
+    trackers: tuple[str, ...] = ()
 
     @property
     def total_bytes(self) -> int:

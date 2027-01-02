@@ -501,17 +501,42 @@ class NexusPHPAdapter:
         except (KeyError, IndexError, ValueError) as exc:
             raise SiteError("download_path 写法不正确，需要包含 {id}") from exc
         url = path if path.startswith(("http://", "https://")) else _join(self.site.url, path)
+        return self.download_url(client, url)
+
+    def download_url(self, client: Any, url: str) -> bytes:
+        target = url if url.startswith(("http://", "https://")) else _join(self.site.url, url)
         kwargs = self._request_kwargs(client)
         try:
-            response = client.get(url, **kwargs)
+            response = client.get(target, **kwargs)
         except _http_error_types() as exc:
             raise SiteError(f"下载种子失败：{exc}") from exc
         if response.status_code >= 400:
+            html = decode_body(response.content, response.headers.get("content-type", ""))
+            if _looks_like_cf_challenge(html):
+                raise SiteError(
+                    f"下载种子失败：HTTP {response.status_code}（触发 Cloudflare 验证，可能是代理 IP 被拦截或 cf_clearance 过期）"
+                )
             raise SiteError(f"下载种子失败：HTTP {response.status_code}")
         if "login.php" in str(response.url) or not response.content.startswith(b"d"):
+            html = decode_body(response.content, response.headers.get("content-type", ""))
+            if _looks_like_cf_challenge(html) or _has_any(html_to_text(html), ("人机验证", "captcha")):
+                raise SiteError(f"站点 {self.site.name} 下载种子触发人机验证，请先在浏览器完成验证或直接上传 .torrent 文件")
             raise SiteError(f"站点 {self.site.name} 没有返回种子文件，可能是登录失效或没有下载权限")
         self._persist_cookies(client, response)
         return response.content
+
+
+def download_external_torrent(url: str, http: HttpConfig, *, fallback_proxy: str = "") -> bytes:
+    """下载未在 sites 中配置的外部 HTTP(S) 种子直链，复用通用 UA、指纹与代理容错。"""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise SiteError("下载链接必须以 http:// 或 https:// 开头")
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    host_label = (parsed.hostname or "外部链接").lower()
+    temp_site = SiteConfig(id="external", name=host_label, url=origin, cookie="")
+    adapter = NexusPHPAdapter(temp_site, http, fallback_proxy=fallback_proxy)
+    with adapter.open_client() as client:
+        return adapter.download_url(client, url)
 
 
 def _join(base: str, path: str) -> str:

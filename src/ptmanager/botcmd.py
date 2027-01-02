@@ -3,13 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from ptmanager.search import extract_download_urls
 from ptmanager.store import ConfigStore, describe_config, describe_sites
 
 
 HELP = """可用命令：
 /status 查看 qB、签到和辅种
 /search 关键词 搜索 PT 种子（可加 @站点id 指定站点；/search go 关键词 搜索并自动选种推送给 qB）
-/dl 编号 从最近搜索结果下载种子并推送给 qB（如 /dl 1 或 /dl 1 3，无参数看上次结果）
+/dl 编号或链接 下载种子推送给 qB（支持编号如 /dl 1 3、种子下载 URL / 详情页 URL / 磁力链；也可直接发送链接或上传 .torrent 文件）
 /progress 查看 qB 正在下载的任务进度与速度（简写 /p）
 /checkin 立即签到，可加站点 id
 /link 预览硬链接
@@ -82,6 +83,8 @@ def execute(text: str, user_id: int, store: ConfigStore, actions: CommandActions
     if not stripped.startswith("/"):
         if not stripped:
             return actions.help_reply() if actions.help_reply else HELP
+        if actions.download is not None and extract_download_urls(stripped, strict_torrent_only=True):
+            return actions.download(stripped)
         try:
             return actions.configure(stripped)
         except Exception:

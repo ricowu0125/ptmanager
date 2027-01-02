@@ -30,6 +30,7 @@ def parse_torrent(data: bytes) -> ParsedTorrent:
         infohash=hashlib.sha1(info_raw).hexdigest(),
         name=name,
         files=tuple(files),
+        trackers=tuple(_trackers(decoded)),
     )
 
 
@@ -77,6 +78,28 @@ def _is_padding(parts: tuple[str, ...]) -> bool:
         return False
     name = parts[-1]
     return "padding_file" in name or name.startswith("_____padding")
+
+
+def _trackers(decoded: dict[bytes, object]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: object) -> None:
+        text = _text(raw).strip()
+        if text and text not in seen:
+            seen.add(text)
+            found.append(text)
+
+    add(decoded.get(b"announce"))
+    announce_list = decoded.get(b"announce-list")
+    if isinstance(announce_list, list):
+        for tier in announce_list:
+            if isinstance(tier, list):
+                for item in tier:
+                    add(item)
+            else:
+                add(tier)
+    return found
 
 
 def _text(value: object) -> str:

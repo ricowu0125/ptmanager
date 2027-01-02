@@ -14,7 +14,17 @@ log = logging.getLogger("ptmanager.telegram")
 
 _MAX_MESSAGE_LEN = 3800
 _MAX_DOC_BYTES = 64 * 1024
+_MAX_TORRENT_BYTES = 16 * 1024 * 1024
 _TEXT_DOC_SUFFIXES = {".txt", ".yaml", ".yml", ".json", ".conf", ".ini", ".cfg", ".md"}
+
+
+@dataclass(frozen=True)
+class TorrentUpload:
+    """用户通过 Telegram 上传的 .torrent 种子文件。"""
+
+    filename: str
+    data: bytes
+    caption: str = ""
 
 
 @dataclass(frozen=True)
@@ -36,7 +46,7 @@ BOT_COMMANDS = [
     {"command": "status", "description": "查看 qB、签到和辅种状态"},
     {"command": "progress", "description": "查看正在下载的任务进度与速度"},
     {"command": "search", "description": "搜索 PT 种子（/search 关键词，/search go 自动下）"},
-    {"command": "dl", "description": "下载搜索结果并推送给 qB（如 /dl 1）"},
+    {"command": "dl", "description": "下载种子（编号、下载URL/磁力链，或直接传 .torrent 文件）"},
     {"command": "checkin", "description": "立即签到（可加站点 id）"},
     {"command": "link", "description": "预览硬链接，/link go 执行并补中文字幕"},
     {"command": "sub", "description": "检查/补齐媒体库中文字幕（/sub go）"},
@@ -81,6 +91,7 @@ class TelegramBot:
         on_text: Callable[[int, str], ReplyPayload],
         *,
         on_callback: Callable[[int, str], ReplyPayload] | None = None,
+        on_torrent: Callable[[int, TorrentUpload], ReplyPayload] | None = None,
         timeout: int = 25,
     ) -> None:
         config = self.get_config()
@@ -120,6 +131,18 @@ class TelegramBot:
                 continue
             user_id = int(user["id"])
             chat_id = int(chat["id"])
+            document = message.get("document")
+            if isinstance(document, dict) and _is_torrent_document(document):
+                self._handle_torrent_document(
+                    config,
+                    document,
+                    caption=str(message.get("caption") or "").strip(),
+                    update_id=update_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    on_torrent=on_torrent,
+                )
+                continue
             text = self._extract_text(config, message, user_id)
             if not text:
                 continue
@@ -288,26 +311,79 @@ class TelegramBot:
                 return f"{text}\n{doc_text}".strip() if text else doc_text
         return text
 
-    def _download_text_document(self, config: AppConfig, document: dict) -> str:
+    def _handle_torrent_document(
+        self,
+        config: AppConfig,
+        document: dict,
+        *,
+        caption: str,
+        update_id: int,
+        user_id: int,
+        chat_id: int,
+        on_torrent: Callable[[int, TorrentUpload], ReplyPayload] | None,
+    ) -> None:
+        filename = str(document.get("file_name") or "upload.torrent").strip() or "upload.torrent"
+        size = int(document.get("file_size") or 0)
+        if not config.telegram.allowed_user_ids:
+            self.send(
+                f"还没有允许操作的用户。你的 Telegram ID 是 {user_id}，把它写进 telegram.allowed_user_ids 或环境变量 TELEGRAM_ALLOWED_USER_IDS。",
+                chat_id=chat_id,
+            )
+            return
+        if user_id not in config.telegram.allowed_user_ids:
+            log.info("忽略未授权用户上传的种子文件 update_id=%d user_id=%d", update_id, user_id)
+            return
+        if on_torrent is None:
+            return
+        if size > _MAX_TORRENT_BYTES:
+            self.send("❌ 种子文件过大（超过 16 MB 上限），无法处理。", chat_id=chat_id)
+            return
+        log.info(
+            "收到 Telegram 种子文件 update_id=%d user_id=%d filename=%s size=%d",
+            update_id,
+            user_id,
+            filename[:80],
+            size,
+        )
+        self._send_typing(config, chat_id)
+        raw = self._download_document_bytes(config, document, max_bytes=_MAX_TORRENT_BYTES)
+        if not raw:
+            self.send("❌ 下载 Telegram 种子文件失败，请重试。", chat_id=chat_id)
+            return
+        try:
+            reply = on_torrent(user_id, TorrentUpload(filename=filename, data=raw, caption=caption))
+        except Exception as exc:
+            log.exception("处理 Telegram 种子文件异常 user_id=%d filename=%s", user_id, filename[:80])
+            reply = f"❌ 处理种子文件时发生异常：{type(exc).__name__}: {exc}"
+        if reply:
+            self.send(reply, chat_id=chat_id)
+
+    def _download_document_bytes(self, config: AppConfig, document: dict, *, max_bytes: int) -> bytes:
         file_id = str(document.get("file_id") or "")
         if not file_id:
-            return ""
+            return b""
         try:
             meta = self._call(config, "getFile", {"file_id": file_id}, timeout=15)
             file_path = str((meta.get("result") or {}).get("file_path") or "")
             if not file_path:
-                return ""
+                return b""
             proxy = config.telegram.proxy or config.http.proxy or None
             url = f"https://api.telegram.org/file/bot{config.telegram.token}/{file_path.lstrip('/')}"
-            with httpx.Client(timeout=20, proxy=proxy, trust_env=False, transport=self._transport) as client:
+            with httpx.Client(timeout=30, proxy=proxy, trust_env=False, transport=self._transport) as client:
                 response = client.get(url)
             response.raise_for_status()
-            if len(response.content) > _MAX_DOC_BYTES:
-                return ""
-            return response.content.decode("utf-8", errors="replace").strip()
+            if len(response.content) > max_bytes:
+                return b""
+            return response.content
         except httpx.HTTPError as exc:
-            log.warning("Telegram 下载配置文档失败：%s", exc)
+            log.warning("Telegram 下载附件失败：%s", exc)
+            return b""
+
+    def _download_text_document(self, config: AppConfig, document: dict) -> str:
+        raw = self._download_document_bytes(config, document, max_bytes=_MAX_DOC_BYTES)
+        if not raw:
             return ""
+        return raw.decode("utf-8", errors="replace").strip()
 
     def _send_typing(self, config: AppConfig, chat_id: int) -> None:
         try:
@@ -406,6 +482,14 @@ def split_chunks(text: str, limit: int = _MAX_MESSAGE_LEN) -> list[str]:
     if current:
         chunks.append("".join(current).rstrip("\n"))
     return [item for item in chunks if item]
+
+
+def _is_torrent_document(document: dict) -> bool:
+    name = str(document.get("file_name") or "").strip().lower()
+    mime = str(document.get("mime_type") or "").strip().lower()
+    if Path(name).suffix.lower() == ".torrent":
+        return True
+    return mime == "application/x-bittorrent"
 
 
 def _is_text_document(document: dict) -> bool:
